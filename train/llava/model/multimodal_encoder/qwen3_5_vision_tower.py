@@ -48,6 +48,10 @@ class LlavaQwen3_5VisionTower(nn.Module):
     (no deepstack_feature_lists).
     """
 
+    # Images reach this tower as pre-packed patch sequences plus an explicit
+    # (T, H, W) grid, not as [B, C, H, W] tensors.
+    packs_patches = True
+
     def __init__(self, vision_tower_path, args, delay_load=False):
         super().__init__()
         self.is_loaded = False
@@ -71,7 +75,6 @@ class LlavaQwen3_5VisionTower(nn.Module):
             rank0_print(f"Using default max_pixels: {processor_kwargs['max_pixels']}")
 
         self.image_processor = AutoImageProcessor.from_pretrained(vision_tower_path, **processor_kwargs)
-        self.vision_tower = None
 
         if hasattr(args, "vision_config"):
             self._config = args.vision_config
@@ -81,13 +84,39 @@ class LlavaQwen3_5VisionTower(nn.Module):
         head_dim = self._config.hidden_size // self._config.num_heads
         self.rotary_pos_emb = Qwen3_5VisionRotaryEmbedding(head_dim // 2)
 
-    def load_model(self, model_path=None, device_map=None):
+        # Merged checkpoints carry the backbone as
+        # model.vision_tower.vision_tower.*, which HF can only place if the
+        # submodule already exists when the state dict is applied. Building it
+        # here keeps merged and legacy split checkpoints on the same code path.
+        self.vision_tower = None
+        if getattr(args, "eager_vision_backbone", False):
+            self.vision_tower = self._build_backbone()
+
+    def _build_backbone(self):
+        """Instantiate Qwen3_5VisionModel with the DiffusionVL module layout."""
+        backbone = Qwen3_5VisionModel(self._config)
+        backbone.rotary_pos_emb = self.rotary_pos_emb
+        if hasattr(backbone, "merger"):
+            delattr(backbone, "merger")
+        return backbone
+
+    def load_model(self, model_path=None, device_map=None, load_weights=True):
         if self.is_loaded:
+            return
+
+        if self.vision_tower is None:
+            self.vision_tower = self._build_backbone()
+
+        if not load_weights:
+            # A merged checkpoint already supplied the backbone weights through
+            # the main state dict; reading them again from disk would overwrite
+            # fine-tuned values with whatever `vision_tower_name` points at.
+            rank0_print("Qwen3.5 vision tower weights came from the main checkpoint.")
+            self.is_loaded = True
             return
 
         path_to_load = model_path if model_path is not None else self.vision_tower_name
         rank0_print(f"Loading Qwen3.5 vision tower weights from path: {path_to_load}")
-        self.vision_tower = Qwen3_5VisionModel(self._config)
 
         try:
             full_state_dict = {}

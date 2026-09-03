@@ -23,12 +23,136 @@ import torch.nn as nn
 from .multimodal_encoder.builder import build_vision_tower
 from .multimodal_resampler.builder import build_vision_resampler
 from .multimodal_projector.builder import build_vision_projector
+from .model_family import DIFFUSIONVL_QWEN3_5, DIFFUSIONVL_QWEN3VL, resolve_family
 
 from llava.constants import IGNORE_INDEX, IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
 
 from llava.mm_utils import get_anyres_image_grid_shape
 from llava.utils import rank0_print, rank_print
 import random
+
+
+def build_qwen3vl_mrope_position_ids(
+    attention_mask,
+    visual_spans,
+    visual_grids,
+    spatial_merge_size,
+    include_text_axis=False,
+):
+    """Build Qwen3-family language-side 3D MRoPE IDs after visual splicing.
+
+    ``visual_spans`` are offsets in each sample's unpadded, expanded embedding
+    sequence. ``visual_grids`` contain the matching pre-merge (T, H, W) grids.
+    Text positions advance linearly; visual positions follow Qwen3-VL's native
+    temporal/height/width mesh and advance the following text by max(H, W).
+
+    Qwen3.5 uses the same visual mesh but stacks a fourth *text* axis in front
+    of T/H/W (upstream's ``[4, bs, seq]`` "text + temporal + height + width"
+    layout), where the text axis is the plain running token index and only feeds
+    mask/cache bookkeeping. Set ``include_text_axis`` for that layout.
+    """
+    if attention_mask is None or attention_mask.dim() != 2:
+        raise ValueError("Qwen3-VL MRoPE requires a 2D attention mask")
+    if spatial_merge_size <= 0:
+        raise ValueError(f"spatial_merge_size must be positive, got {spatial_merge_size}")
+
+    batch_size, padded_length = attention_mask.shape
+    num_axes = 4 if include_text_axis else 3
+    position_ids = torch.zeros(
+        (num_axes, batch_size, padded_length),
+        dtype=torch.long,
+        device=attention_mask.device,
+    )
+
+    for batch_idx in range(batch_size):
+        spans = visual_spans[batch_idx]
+        grids = visual_grids[batch_idx]
+        if len(spans) != len(grids):
+            raise ValueError(
+                f"Qwen3-VL visual span/grid mismatch for sample {batch_idx}: "
+                f"{len(spans)} spans vs {len(grids)} grids"
+            )
+
+        valid_mask = attention_mask[batch_idx].bool()
+        valid_length = int(valid_mask.sum().item())
+        sample_positions = []
+        cursor = 0
+        current_pos = 0
+
+        for (span_start, span_end), grid_thw in zip(spans, grids):
+            span_start = min(int(span_start), valid_length)
+            span_end = min(int(span_end), valid_length)
+            if span_start < cursor or span_end < span_start:
+                raise ValueError(
+                    f"Invalid Qwen3-VL visual span {(span_start, span_end)} "
+                    f"for sample {batch_idx}"
+                )
+
+            text_length = span_start - cursor
+            if text_length:
+                text_pos = torch.arange(
+                    current_pos,
+                    current_pos + text_length,
+                    dtype=torch.long,
+                    device=attention_mask.device,
+                )
+                sample_positions.append(text_pos.unsqueeze(0).expand(3, -1))
+                current_pos += text_length
+
+            visual_length = span_end - span_start
+            if visual_length:
+                grid = torch.as_tensor(grid_thw, device=attention_mask.device)
+                grid_t = int(grid[0].item())
+                grid_h = int(grid[1].item()) // spatial_merge_size
+                grid_w = int(grid[2].item()) // spatial_merge_size
+                expected_visual_length = grid_t * grid_h * grid_w
+                if visual_length > expected_visual_length:
+                    raise ValueError(
+                        f"Qwen3-VL visual span length {visual_length} exceeds grid-derived "
+                        f"length {expected_visual_length} for sample {batch_idx}"
+                    )
+
+                temporal = torch.arange(grid_t, device=attention_mask.device)
+                height = torch.arange(grid_h, device=attention_mask.device) + current_pos
+                width = torch.arange(grid_w, device=attention_mask.device) + current_pos
+                t_grid, h_grid, w_grid = torch.meshgrid(
+                    temporal, height, width, indexing="ij"
+                )
+                vision_pos = torch.stack([t_grid, h_grid, w_grid], dim=0).reshape(3, -1)
+                vision_pos[0] += current_pos
+                sample_positions.append(vision_pos[:, :visual_length])
+                current_pos += max(grid_h, grid_w)
+
+            cursor = span_end
+
+        trailing_text_length = valid_length - cursor
+        if trailing_text_length:
+            text_pos = torch.arange(
+                current_pos,
+                current_pos + trailing_text_length,
+                dtype=torch.long,
+                device=attention_mask.device,
+            )
+            sample_positions.append(text_pos.unsqueeze(0).expand(3, -1))
+
+        sample_position_ids = (
+            torch.cat(sample_positions, dim=1)
+            if sample_positions
+            else torch.empty((3, 0), dtype=torch.long, device=attention_mask.device)
+        )
+        if sample_position_ids.shape[1] != valid_length:
+            raise ValueError(
+                f"Qwen3-VL MRoPE length mismatch for sample {batch_idx}: "
+                f"built {sample_position_ids.shape[1]}, expected {valid_length}"
+            )
+        if include_text_axis:
+            text_axis = torch.arange(
+                valid_length, dtype=torch.long, device=attention_mask.device
+            ).unsqueeze(0)
+            sample_position_ids = torch.cat([text_axis, sample_position_ids], dim=0)
+        position_ids[:, batch_idx, valid_mask] = sample_position_ids
+
+    return position_ids
 
 
 class LlavaMetaModel:
@@ -51,7 +175,7 @@ class LlavaMetaModel:
             vision_tower = vision_tower[0]
         return vision_tower
 
-    def initialize_vision_modules(self, model_args, fsdp=None):
+    def initialize_vision_modules(self, model_args, fsdp=None, load_vision_weights=True):
         vision_tower = model_args.vision_tower
         mm_vision_select_layer = model_args.mm_vision_select_layer
         mm_vision_select_feature = model_args.mm_vision_select_feature
@@ -81,7 +205,15 @@ class LlavaMetaModel:
                 vision_resampler = self.vision_resampler
                 vision_tower = self.vision_tower
 
-        vision_tower.load_model()
+        # `load_vision_weights=False` means the caller already placed the visual
+        # weights from the checkpoint's main state dict, so re-reading them from
+        # `vision_tower_name` would silently replace fine-tuned values with the
+        # weights of whatever checkpoint that path happens to point at.
+        try:
+            vision_tower.load_model(load_weights=load_vision_weights)
+        except TypeError:
+            # Towers that predate the `load_weights` argument (e.g. SigLIP).
+            vision_tower.load_model()
         if hasattr(self.config, 'vision_tower_state_dict'):
             rank0_print(">>> Loading pre-converted Qwen vision tower weights...")
             incompatible_keys = vision_tower.vision_tower.load_state_dict(
@@ -95,9 +227,22 @@ class LlavaMetaModel:
         # carried over by from_pretrained.
         if hasattr(self.config, 'deepstack_state_dict') and hasattr(vision_tower.vision_tower, 'deepstack_merger_list'):
             rank0_print(">>> Loading pre-converted Qwen3-VL DeepStack merger weights...")
-            ds_incompatible = vision_tower.vision_tower.load_state_dict(
-                self.config.deepstack_state_dict, strict=False
-            )
+            ds_state = self.config.deepstack_state_dict
+            # Converter keys are deepstack_merger_list.*; strip that prefix for
+            # ModuleList.load_state_dict, or keep as-is for the parent module.
+            if any(k.startswith("deepstack_merger_list.") for k in ds_state):
+                ds_incompatible = vision_tower.vision_tower.deepstack_merger_list.load_state_dict(
+                    {
+                        k[len("deepstack_merger_list."):]: v
+                        for k, v in ds_state.items()
+                        if k.startswith("deepstack_merger_list.")
+                    },
+                    strict=False,
+                )
+            else:
+                ds_incompatible = vision_tower.vision_tower.deepstack_merger_list.load_state_dict(
+                    ds_state, strict=False
+                )
             rank0_print(f">>> DeepStack merger weight loading report: {ds_incompatible}")
             del self.config.deepstack_state_dict
 
@@ -219,8 +364,7 @@ class LlavaMetaForCausalLM(ABC):
     def encode_images(self, images, image_grid_thw=None):
 
         vision_tower = self.get_model().get_vision_tower()
-        name_lower = vision_tower.vision_tower_name.lower()
-        if 'qwen' in name_lower:
+        if getattr(vision_tower, "packs_patches", False):
             # Qwen's vision tower requires `grid_thw`
             if image_grid_thw is None:
                 raise ValueError("`image_grid_thw` is required for Qwen vision tower but not provided.")
@@ -392,44 +536,45 @@ class LlavaMetaForCausalLM(ABC):
             if modalities[_] == "video":
                 video_idx_in_batch.append(_)
 
+        vision_tower = self.get_vision_tower()
+        packs_patches = bool(vision_tower) and getattr(vision_tower, "packs_patches", False)
+
         images_list = []
         for image in images:
-            vision_tower = self.get_vision_tower()
-            is_qwen = vision_tower and 'qwen' in vision_tower.vision_tower_name.lower()
-            
-            if is_qwen and image.dim() == 2:
+            if packs_patches and image.dim() == 2:
+                images_list.append(image)
+            elif image.ndim == 4:
                 images_list.append(image)
             else:
-                if image.ndim == 4:
-                    images_list.append(image)
-                else:
-                    images_list.append(image.unsqueeze(0))
+                images_list.append(image.unsqueeze(0))
         concat_images = torch.cat([image for image in images_list], dim=0)
-        vision_tower = self.get_vision_tower()
-        if 'qwen' in vision_tower.vision_tower_name.lower():
-            # For Qwen-VL, the images are already processed features from the dataloader.
-            # We just need to use them directly, along with the pre-computed grid_thw.
+        if packs_patches:
+            # The dataloader already packed and normalized the patches; the tower
+            # needs the matching grid to recover their spatial layout.
             if image_grid_thws is None:
                 raise ValueError("`image_grid_thws` must be provided by the dataloader for Qwen models.")
-
-            images_to_encode = concat_images
             image_grid_thw = torch.tensor(image_grid_thws, device=self.device)
         else:
-            images_to_encode = concat_images
             image_grid_thw = None
 
-        image_features_tuple = self.encode_images(images_to_encode, image_grid_thw=image_grid_thw)
+        image_features_tuple = self.encode_images(concat_images, image_grid_thw=image_grid_thw)
         projector_out = self.get_model().mm_projector(image_features_tuple)
 
         # Qwen3-VL projector returns (features, deepstack_features); Qwen2.5-VL
         # returns a plain tensor. Normalize both to (features, deepstack_features).
-        is_qwen3 = 'qwen3' in vision_tower.vision_tower_name.lower()
+        family = resolve_family(getattr(self.config, "model_type", ""))
+        is_qwen3_5 = family == DIFFUSIONVL_QWEN3_5
+        # Qwen3-VL and Qwen3.5 share the same native visual position mesh, so
+        # both need the language-side MRoPE IDs built here rather than the flat
+        # arange the generic LLaVA path would leave behind. They differ only in
+        # how many axes the text model expects (3 vs. text + 3).
+        needs_mrope = is_qwen3_5 or family == DIFFUSIONVL_QWEN3VL
         if isinstance(projector_out, tuple):
             ordered_image_features, deepstack_image_embeds = projector_out
         else:
             ordered_image_features, deepstack_image_embeds = projector_out, None
 
-        if 'qwen' in vision_tower.vision_tower_name.lower():
+        if packs_patches:
             split_sizes = (image_grid_thw.prod(dim=1) // (self.get_vision_tower().vision_tower.spatial_merge_size ** 2)).tolist()
         else:
             split_sizes = [image.shape[0] for image in images_list]
@@ -457,7 +602,7 @@ class LlavaMetaForCausalLM(ABC):
                     image_features.append(image_feat)
 
         # For Qwen-VL, the features are already processed, projected, and correctly ordered by its specific projector.
-        if 'qwen' not in vision_tower.vision_tower_name.lower():
+        if not packs_patches:
             mm_patch_merge_type = getattr(self.config, "mm_patch_merge_type", "flat")
             image_aspect_ratio = getattr(self.config, "image_aspect_ratio", "square")
             mm_newline_position = getattr(self.config, "mm_newline_position", "one_token")
@@ -610,6 +755,7 @@ class LlavaMetaForCausalLM(ABC):
         # those spans. Used to build visual_pos_masks / deepstack_visual_embeds.
         per_batch_visual_spans = []
         per_batch_deepstack = []
+        per_batch_visual_grids = []
         cur_image_idx = 0
         for batch_idx, cur_input_ids in enumerate(input_ids):
             num_images = (cur_input_ids == IMAGE_TOKEN_INDEX).sum()
@@ -624,6 +770,7 @@ class LlavaMetaForCausalLM(ABC):
                 cur_image_idx += 1
                 per_batch_visual_spans.append(visual_spans)
                 per_batch_deepstack.append(batch_deepstack)
+                per_batch_visual_grids.append([])
                 continue
 
             image_token_indices = [-1] + torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist() + [cur_input_ids.shape[0]]
@@ -638,6 +785,7 @@ class LlavaMetaForCausalLM(ABC):
             cur_input_embeds_no_im = torch.split(cur_input_embeds, split_sizes, dim=0)
             cur_new_input_embeds = []
             cur_new_labels = []
+            batch_visual_grids = []
 
             running_len = 0
             for i in range(num_images + 1):
@@ -656,6 +804,8 @@ class LlavaMetaForCausalLM(ABC):
                             for layer in range(len(deepstack_per_image))
                         ]
                         batch_deepstack.append(img_ds)
+                    if needs_mrope:
+                        batch_visual_grids.append(image_grid_thw[cur_image_idx])
                     cur_image_idx += 1
                     cur_new_input_embeds.append(cur_image_features)
                     n_vis = cur_image_features.shape[0]
@@ -672,6 +822,7 @@ class LlavaMetaForCausalLM(ABC):
             new_labels.append(cur_new_labels)
             per_batch_visual_spans.append(visual_spans)
             per_batch_deepstack.append(batch_deepstack)
+            per_batch_visual_grids.append(batch_visual_grids)
 
         # Truncate sequences to max length as image embeddings can make the sequence longer
         tokenizer_model_max_length = getattr(self.config, "tokenizer_model_max_length", None)
@@ -751,14 +902,20 @@ class LlavaMetaForCausalLM(ABC):
         else:
             new_labels = new_labels_padded
 
-        if _attention_mask is None:
+        if _attention_mask is None and not needs_mrope:
             attention_mask = None
         else:
-            attention_mask = attention_mask.to(dtype=_attention_mask.dtype)
+            attention_mask = attention_mask.to(
+                dtype=_attention_mask.dtype if _attention_mask is not None else torch.bool
+            )
 
-        if _position_ids is None:
+        if _position_ids is None and not needs_mrope:
             position_ids = None
-        if getattr(self.config, "use_pos_skipping", False) and self.training:
+        if (
+            getattr(self.config, "use_pos_skipping", False)
+            and self.training
+            and not needs_mrope
+        ):
             position_ids = torch.arange(new_input_embeds.size(1), device=new_input_embeds.device).unsqueeze(0).to(new_input_embeds.device)
             split_position = random.randint(0, new_input_embeds.size(1))
             left_add = random.randint(0, self.config.pos_skipping_range)
@@ -845,6 +1002,24 @@ class LlavaMetaForCausalLM(ABC):
                             position_ids = torch.cat([position_ids, additional_pos_ids], dim=1)
                 else:
                     raise ValueError("attention_mask is None")
+
+        if needs_mrope:
+            spatial_merge_size = int(
+                self.get_vision_tower().vision_tower.spatial_merge_size
+            )
+            position_ids = build_qwen3vl_mrope_position_ids(
+                attention_mask=attention_mask,
+                visual_spans=per_batch_visual_spans,
+                visual_grids=per_batch_visual_grids,
+                spatial_merge_size=spatial_merge_size,
+                include_text_axis=is_qwen3_5,
+            )
+            if getattr(self.config, "use_pos_skipping", False) and self.training:
+                split_position = random.randint(0, position_ids.shape[-1])
+                left_add = random.randint(0, self.config.pos_skipping_range)
+                right_add = random.randint(left_add, self.config.pos_skipping_range)
+                position_ids[..., :split_position] += left_add
+                position_ids[..., split_position:] += right_add
                     
         # add conversation_ids
         if is_llada and attention_mask is not None:

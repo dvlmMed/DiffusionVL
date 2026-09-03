@@ -18,6 +18,7 @@ from transformers import AutoTokenizer, AutoConfig, BitsAndBytesConfig
 import torch
 from llava.model import *
 from llava.constants import DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
+from llava.model.model_family import KNOWN_FAMILIES, resolve_family
 from llava.utils import rank0_print
 
 
@@ -74,7 +75,9 @@ def load_pretrained_model(
     rank0_print(f"Detected model type: {model_type}")
 
     # Load model based on type
-    if model_type == "diffusionvl_qwen3vl":
+    if model_type == "diffusionvl_qwen3_5":
+        tokenizer, model = _load_diffusionvl_qwen3_5(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
+    elif model_type == "diffusionvl_qwen3vl":
         tokenizer, model = _load_diffusionvl_qwen3vl(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
     elif model_type == "diffusionvl_qwenvl":
         tokenizer, model = _load_diffusionvl_qwenvl(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
@@ -87,7 +90,7 @@ def load_pretrained_model(
     elif model_type == "llava_llada":
         tokenizer, model = _load_llava_llada(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
     else:
-        raise ValueError(f"Unsupported model type: {model_type}. Supported types: diffusionvl_qwen3vl, diffusionvl_qwenvl, diffusionvl_qwen, llava_qwen, llava_llada_bd3lm, llava_llada")
+        raise ValueError(f"Unsupported model type: {model_type}. Supported types: {sorted(KNOWN_FAMILIES)}")
 
     rank0_print(f"Model Class: {model.__class__.__name__}")
 
@@ -138,33 +141,26 @@ def _detect_model_type(model_path, model_name, force_model_type):
     if force_model_type is not None:
         return force_model_type
 
-    # Try to read from config.json
+    # config.json's model_type is written by the converters and re-derived on
+    # every save, so it is authoritative; the name heuristics below only cover
+    # checkpoints whose config is missing or unreadable.
     config_path = os.path.join(model_path, "config.json")
     if os.path.exists(config_path):
         import json
         try:
             with open(config_path, 'r') as f:
                 config_dict = json.load(f)
-            model_type = config_dict.get("model_type", "")
-
-            if model_type == "diffusionvl_qwen3vl":
-                return "diffusionvl_qwen3vl"
-            elif model_type in ["diffusionvl_qwenvl", "llada_qwen"]:
-                return "diffusionvl_qwenvl"
-            elif model_type == "diffusionvl_qwen":
-                return "diffusionvl_qwen"
-            elif model_type == "llava_llada_bd3lm":
-                return "llava_llada_bd3lm"
-            elif model_type == "llava_llada":
-                return "llava_llada"
-            elif model_type == "llava_qwen":
-                return "llava_qwen"
-        except:
+            family = resolve_family(config_dict.get("model_type", ""))
+            if family:
+                return family
+        except Exception:
             pass
 
     # Fallback to model name heuristics
     model_name_lower = model_name.lower()
-    if "diffusionvl" in model_name_lower and "qwen3vl" in model_name_lower:
+    if "diffusionvl" in model_name_lower and ("qwen3_5" in model_name_lower or "qwen3.5" in model_name_lower):
+        return "diffusionvl_qwen3_5"
+    elif "diffusionvl" in model_name_lower and "qwen3vl" in model_name_lower:
         return "diffusionvl_qwen3vl"
     elif "diffusionvl" in model_name_lower and "qwenvl" in model_name_lower:
         return "diffusionvl_qwenvl"
@@ -178,6 +174,33 @@ def _detect_model_type(model_path, model_name, force_model_type):
         return "llava_qwen"
 
     raise ValueError(f"Cannot detect model type for {model_name}. Please specify force_model_type.")
+
+
+def _load_diffusionvl_qwen3_5(model_path, attn_implementation, customized_config, overwrite_config, kwargs):
+    """Load DiffusionVL-Qwen3.5 model (hybrid Gated DeltaNet / full attention + BD3-LM)."""
+    from llava.model.language_model.llava_diffusionvl_qwen3_5 import DiffusionVLQwen3_5Config, DiffusionVLQwen3_5ForCausalLM
+
+    rank0_print(f"Loading DiffusionVL-Qwen3.5 (Qwen3.5 + BD3-LM) from: {model_path}")
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+
+    if customized_config is None:
+        llava_cfg = DiffusionVLQwen3_5Config.from_pretrained(model_path)
+    else:
+        llava_cfg = customized_config
+
+    if overwrite_config is not None:
+        rank0_print(f"Overwriting config with {overwrite_config}")
+        for k, v in overwrite_config.items():
+            setattr(llava_cfg, k, v)
+
+    model = DiffusionVLQwen3_5ForCausalLM.from_pretrained(
+        model_path,
+        low_cpu_mem_usage=True,
+        attn_implementation=attn_implementation,
+        config=llava_cfg,
+        **kwargs
+    )
+    return tokenizer, model
 
 
 def _load_diffusionvl_qwen3vl(model_path, attn_implementation, customized_config, overwrite_config, kwargs):

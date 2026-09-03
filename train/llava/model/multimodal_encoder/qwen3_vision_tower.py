@@ -55,6 +55,10 @@ DEFAULT_MAX_PIXELS = 512 * 512  # 262144
 class LlavaQwen3VisionTower(nn.Module):
     """Vision tower wrapping `Qwen3VLVisionModel`, stopping before the main merger."""
 
+    # Images reach this tower as pre-packed patch sequences plus an explicit
+    # (T, H, W) grid, not as [B, C, H, W] tensors.
+    packs_patches = True
+
     def __init__(self, vision_tower_path, args, delay_load=False):
         super().__init__()
         self.is_loaded = False
@@ -81,7 +85,6 @@ class LlavaQwen3VisionTower(nn.Module):
         processor_kwargs["max_pixels"] = max_pixels
 
         self.image_processor = AutoImageProcessor.from_pretrained(vision_tower_path, **processor_kwargs)
-        self.vision_tower = None
 
         if hasattr(args, "vision_config"):
             self._config = args.vision_config
@@ -93,17 +96,43 @@ class LlavaQwen3VisionTower(nn.Module):
         # (operates on half the head dim).
         self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2)
 
-    def load_model(self, model_path=None, device_map=None):
+        # Merged checkpoints carry the backbone as
+        # model.vision_tower.vision_tower.*, which HF can only place if the
+        # submodule already exists when the state dict is applied. Building it
+        # here keeps eager and legacy split checkpoints on the same code path.
+        self.vision_tower = None
+        if getattr(args, "eager_vision_backbone", False):
+            self.vision_tower = self._build_backbone()
+
+    def _build_backbone(self):
+        """Instantiate Qwen3VLVisionModel with the DiffusionVL module layout."""
+        # The full model includes patch_embed, pos_embed, blocks, merger and
+        # deepstack_merger_list. The top-level merger is dropped because the main
+        # merger is owned by the projector; deepstack_merger_list is integral to
+        # the tower forward and stays.
+        backbone = Qwen3VLVisionModel(self._config)
+        backbone.rotary_pos_emb = self.rotary_pos_emb
+        if hasattr(backbone, "merger"):
+            delattr(backbone, "merger")
+        return backbone
+
+    def load_model(self, model_path=None, device_map=None, load_weights=True):
         if self.is_loaded:
+            return
+
+        if self.vision_tower is None:
+            self.vision_tower = self._build_backbone()
+
+        if not load_weights:
+            # A merged checkpoint already supplied the backbone weights through
+            # the main state dict; reading them again from disk would overwrite
+            # fine-tuned values with whatever `vision_tower_name` points at.
+            rank0_print("Qwen3-VL vision tower weights came from the main checkpoint.")
+            self.is_loaded = True
             return
 
         path_to_load = model_path if model_path is not None else self.vision_tower_name
         rank0_print(f"Loading Qwen3-VL vision tower weights from path: {path_to_load}")
-        # Build the full Qwen3VLVisionModel (includes patch_embed, pos_embed,
-        # blocks, merger, and deepstack_merger_list). We delete the top-level
-        # `merger` afterwards because the main merger is owned by the projector,
-        # but we keep `deepstack_merger_list` since it is integral to the tower.
-        self.vision_tower = Qwen3VLVisionModel(self._config)
 
         try:
             full_state_dict = {}
@@ -184,10 +213,18 @@ class LlavaQwen3VisionTower(nn.Module):
               - deepstack_features: list of (visual_seq_len, out_hidden_size)
                 tensors, already merged, one per deepstack visual index.
         """
+        # DeepSpeed / HF Trainer often keep LayerNorm weights in fp32 while
+        # pixel activations arrive as bf16. Align activations to the block
+        # parameter dtype for the vision forward, then cast outputs back.
+        input_dtype = hidden_states.dtype
+        param_dtype = self.vision_tower.blocks[0].norm1.weight.dtype
+        hidden_states = hidden_states.to(dtype=param_dtype)
+
         hidden_states = self.vision_tower.patch_embed(hidden_states)
 
         # Learned absolute positional embedding, interpolated to the actual grid.
         pos_embeds = self.vision_tower.fast_pos_embed_interpolate(grid_thw)
+        pos_embeds = pos_embeds.to(dtype=hidden_states.dtype, device=hidden_states.device)
         hidden_states = hidden_states + pos_embeds
 
         rotary_pos_emb = self.vision_tower.rot_pos_emb(grid_thw)
@@ -196,7 +233,10 @@ class LlavaQwen3VisionTower(nn.Module):
         hidden_states = hidden_states.reshape(seq_len, -1)
         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
         emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-        position_embeddings = (emb.cos(), emb.sin())
+        position_embeddings = (
+            emb.cos().to(dtype=hidden_states.dtype),
+            emb.sin().to(dtype=hidden_states.dtype),
+        )
 
         # Full attention over each image's patches (no windowing in Qwen3-VL).
         cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
@@ -220,6 +260,8 @@ class LlavaQwen3VisionTower(nn.Module):
                 ](hidden_states)
                 deepstack_feature_lists.append(deepstack_feature)
 
+        hidden_states = hidden_states.to(dtype=input_dtype)
+        deepstack_feature_lists = [feat.to(dtype=input_dtype) for feat in deepstack_feature_lists]
         return hidden_states, deepstack_feature_lists
 
     @property

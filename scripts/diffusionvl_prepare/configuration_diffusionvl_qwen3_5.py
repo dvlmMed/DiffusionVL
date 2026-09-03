@@ -19,6 +19,22 @@
 
 from transformers.configuration_utils import PretrainedConfig
 
+# Qwen3.5's rope keys, spelled out rather than imported from
+# transformers.models.qwen3_5 so this file stays loadable across transformers
+# versions. Mirrors Qwen3_5TextConfig.ignore_keys_at_rope_validation upstream.
+MROPE_ROPE_KEYS = {"mrope_section", "mrope_interleaved"}
+
+
+class MRoPETextConfig(PretrainedConfig):
+    """Plain text sub-config that tolerates Qwen3.5's mrope rope keys.
+
+    The generic "default" rope validator does not know about mrope_section /
+    mrope_interleaved, so a bare PretrainedConfig warns that they are
+    unrecognized -- which reads as though 4-axis MRoPE were being dropped.
+    """
+
+    ignore_keys_at_rope_validation = MROPE_ROPE_KEYS
+
 
 class DiffusionVLQwen3_5Config(PretrainedConfig):
     """Configuration for DiffusionVL-Qwen3.5.
@@ -31,6 +47,9 @@ class DiffusionVLQwen3_5Config(PretrainedConfig):
     model_type = "diffusionvl_qwen3_5"
     is_composition = True
     keys_to_ignore_at_inference = ["past_key_values"]
+    # text_config's rope_parameters get flattened onto this config, so it must
+    # also honour the text config's validation contract (see MRoPETextConfig).
+    ignore_keys_at_rope_validation = MROPE_ROPE_KEYS
 
     def __init__(
         self,
@@ -42,6 +61,7 @@ class DiffusionVLQwen3_5Config(PretrainedConfig):
         vision_end_token_id=248054,
         enable_bd3lm=True,
         bd3lm_block_size=8,
+        bd3lm_linear_block_bidirectional=False,
         mask_token_id=None,
         tie_word_embeddings=True,
         **kwargs,
@@ -67,7 +87,7 @@ class DiffusionVLQwen3_5Config(PretrainedConfig):
         if isinstance(vision_config, dict):
             vision_config = PretrainedConfig.from_dict(vision_config)
         if isinstance(text_config, dict):
-            text_config = PretrainedConfig.from_dict(text_config)
+            text_config = MRoPETextConfig.from_dict(text_config)
         self.vision_config = vision_config
         self.text_config = text_config
 
@@ -79,6 +99,9 @@ class DiffusionVLQwen3_5Config(PretrainedConfig):
         # BD3-LM inference parameters.
         self.enable_bd3lm = enable_bd3lm
         self.bd3lm_block_size = bd3lm_block_size
+        # Set by training when the linear layers were fine-tuned to read a whole
+        # block at once; sampling has to use the same operator.
+        self.bd3lm_linear_block_bidirectional = bd3lm_linear_block_bidirectional
         # Qwen3.5 vocab is 248320; use the last token as mask token if not set.
         self.mask_token_id = mask_token_id if mask_token_id is not None else 248319
 

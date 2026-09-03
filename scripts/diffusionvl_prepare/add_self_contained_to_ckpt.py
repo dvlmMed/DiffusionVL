@@ -5,6 +5,12 @@ Copies the three self-contained .py files into the checkpoint directory and
 adds the required `auto_map` (and bd3lm inference fields if missing) to
 config.json. Supports both Qwen3-VL and Qwen3.5 checkpoints.
 
+The Trainer only writes the weights and the tokenizer, so a freshly trained
+checkpoint is also missing the image-processor config that AutoProcessor needs.
+Those files are backfilled from the base checkpoint (by default the one
+`mm_vision_tower` points at), and `mm_vision_tower` is then retargeted at the
+checkpoint itself so it stops referring to the base model's visual weights.
+
 Usage:
     # Qwen3-VL checkpoint:
     python add_self_contained_to_ckpt.py --ckpt_path /path/to/checkpoint --variant qwen3vl
@@ -14,9 +20,48 @@ Usage:
 """
 
 import argparse
+import glob
 import json
 import os
 import shutil
+
+# Files the Trainer does not save but inference needs. Copied from the base
+# checkpoint only when absent, so anything the run saved itself always wins.
+#
+# vision_config.json is deliberately NOT in this list: it is the marker of the
+# legacy split layout, and dropping it next to a checkpoint whose visual weights
+# live in the main shard would make the loader prefer the base model's sidecar
+# weights over the fine-tuned ones.
+BACKFILL_FILES = [
+    "preprocessor_config.json",  # required: AutoProcessor builds the image processor from it
+    "generation_config.json",
+    "merges.txt",
+    "vocab.json",
+]
+
+VISUAL_WEIGHT_MARKERS = ("vision_tower", "mm_projector")
+
+
+def _has_merged_visual_weights(ckpt_path):
+    """True when the checkpoint's own shards carry the visual stack."""
+    index = os.path.join(ckpt_path, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index) as fp:
+            keys = json.load(fp).get("weight_map", {}).keys()
+        return any(m in k for k in keys for m in VISUAL_WEIGHT_MARKERS)
+
+    shards = sorted(glob.glob(os.path.join(ckpt_path, "*.safetensors")))
+    if not shards:
+        return False
+    try:
+        from safetensors import safe_open
+    except ImportError:
+        return False
+    for shard in shards:
+        with safe_open(shard, framework="pt") as f:
+            if any(m in k for k in f.keys() for m in VISUAL_WEIGHT_MARKERS):
+                return True
+    return False
 
 
 VARIANTS = {
@@ -58,6 +103,11 @@ def main():
                         help="Model variant. If not specified, auto-detect from config.json model_type.")
     parser.add_argument("--src_dir", type=str, default=None,
                         help="Directory containing the self-contained .py files (default: same dir as this script).")
+    parser.add_argument("--backfill_from", type=str, default=None,
+                        help="Base checkpoint to copy missing processor/tokenizer files from "
+                             "(default: whatever mm_vision_tower points at).")
+    parser.add_argument("--no_backfill", action="store_true",
+                        help="Skip backfilling missing processor/tokenizer files.")
     args = parser.parse_args()
 
     ckpt_path = args.ckpt_path
@@ -110,12 +160,57 @@ def main():
     cfg.setdefault("mask_token_id", variant["mask_token_id"])
     cfg.setdefault("model_type", variant["model_type"])
 
+    # --- Step 2a: Backfill the files the Trainer never wrote ---
+    base_path = args.backfill_from or cfg.get("mm_vision_tower")
+    if not args.no_backfill:
+        print("Backfilling missing processor/tokenizer files...")
+        if not base_path or not os.path.isdir(base_path):
+            print(f"  SKIPPED: base checkpoint not available ({base_path!r})")
+        else:
+            for fname in BACKFILL_FILES:
+                dst = os.path.join(ckpt_path, fname)
+                if os.path.exists(dst):
+                    print(f"  - {fname}: already present, keeping the checkpoint's own copy")
+                    continue
+                src = os.path.join(base_path, fname)
+                if not os.path.exists(src):
+                    print(f"  - {fname}: not in base checkpoint, skipping")
+                    continue
+                shutil.copy2(src, dst)
+                print(f"  - {fname}: copied from base checkpoint")
+
+    # --- Step 2b: Point mm_vision_tower at this checkpoint ---
+    # The Trainer inherits the field from the base model, so a fine-tuned
+    # checkpoint claims its visual weights live in the base checkpoint. That is
+    # only harmless while the loader prefers the merged weights; make the
+    # checkpoint self-describing instead.
+    if _has_merged_visual_weights(ckpt_path):
+        previous = cfg.get("mm_vision_tower")
+        resolved = os.path.abspath(ckpt_path)
+        if previous != resolved:
+            cfg["mm_vision_tower"] = resolved
+            print(f"Retargeted mm_vision_tower at this checkpoint (was {previous})")
+    else:
+        print("No visual weights in this checkpoint's shards; leaving mm_vision_tower as is.")
+
     with open(config_path, "w") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
         f.write("\n")
     print(f"Updated config.json: auto_map + bd3lm fields ({variant_key})")
 
-    # --- Step 2b: Fix preprocessor_config.json ---
+    # --- Step 2b: Drop leftover Qwen3VL processor_class so AutoProcessor
+    # uses auto_map (DiffusionVL processor) instead of loading a video tower.
+    tokenizer_cfg_path = os.path.join(ckpt_path, "tokenizer_config.json")
+    if os.path.exists(tokenizer_cfg_path):
+        with open(tokenizer_cfg_path, "r") as f:
+            tok_cfg = json.load(f)
+        if tok_cfg.pop("processor_class", None) is not None:
+            with open(tokenizer_cfg_path, "w") as f:
+                json.dump(tok_cfg, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            print("Removed processor_class from tokenizer_config.json")
+
+    # --- Step 2c: Fix preprocessor_config.json ---
     preprocessor_cfg_path = os.path.join(ckpt_path, "preprocessor_config.json")
     if os.path.exists(preprocessor_cfg_path):
         with open(preprocessor_cfg_path, "r") as f:

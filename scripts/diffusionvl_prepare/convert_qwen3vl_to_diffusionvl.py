@@ -9,82 +9,134 @@ from huggingface_hub import snapshot_download
 
 # NOTE on scope:
 # This script only performs a *weight-format* conversion from the upstream
-# Qwen3-VL layout to the DiffusionVL checkpoint layout (separate
-# model / vision_tower / projector / deepstack_merger safetensors files).
-# Qwen3-VL introduces several visual-encoder changes over Qwen2.5-VL:
+# Qwen3-VL layout to the DiffusionVL checkpoint layout. Qwen3-VL introduces
+# several visual-encoder changes over Qwen2.5-VL:
 #   - DeepStack multi-layer feature fusion (deepstack_merger_list)
 #   - a learned positional embedding (pos_embed)
 #   - interleaved MRope (mrope_interleaved)
 #   - QK-norm in the language-model attention (self_attn.q/k_norm)
 # These weights are preserved faithfully, but actually loading and running
-# them inside DiffusionVL additionally requires:
-#   1. upgrading `transformers` to a version that ships
-#      `Qwen3VLForConditionalGeneration`, and
-#   2. adapting the DiffusionVL visual code (llava_diffusionvl_qwenvl.py,
-#      qwen_vision_tower.py, qwen_projector.py) to the Qwen3-VL visual classes.
-# This script makes no code-side assumptions, so the produced checkpoint can
-# serve as the faithful source of truth for that follow-up work.
+# them inside DiffusionVL additionally requires a `transformers` release that
+# ships `Qwen3VLForConditionalGeneration`.
+#
+# Output layout (the same one the HF Trainer writes, so a converted checkpoint
+# and a fine-tuned checkpoint are interchangeable):
+#
+#   model-00001-of-00002.safetensors   language backbone (model.* / lm_head.*)
+#   model-00002-of-00002.safetensors   model.vision_tower.vision_tower.*
+#                                      model.mm_projector.merger.*
+#   model.safetensors.index.json       maps every tensor to its shard
+#   config.json                        + mm_* fields describing the visual stack
+#
+# `--emit-sidecars` additionally writes the older split layout
+# (vision_tower / projector / deepstack_merger safetensors + vision_config.json)
+# for tooling that still expects it. It is off by default because keeping both
+# copies means the visual weights are stored twice and the loader has to guess
+# which one is authoritative.
+
+LM_SHARD = "model-00001-of-00002.safetensors"
+VISUAL_SHARD = "model-00002-of-00002.safetensors"
+INDEX_NAME = "model.safetensors.index.json"
+
+VISION_MODULE_PREFIX = "model.vision_tower.vision_tower."
+PROJECTOR_MODULE_PREFIX = "model.mm_projector.merger."
 
 
-def convert_qwen3vl_to_diffusionvl(source_path, dest_path):
-    """
-    Converts a Hugging Face Qwen3-VL checkpoint to the DiffusionVL checkpoint
-    layout by remapping tensor keys via pure prefix substitution.
-
-    Unlike the Qwen2.5-VL converter, we avoid instantiating
-    `Qwen3VLForConditionalGeneration` (not available in older `transformers`
-    releases and memory-heavy). Instead we read the safetensors directly and
-    route each tensor into one of four output files based on its key prefix,
-    which is sufficient because the upstream key naming is already regular.
-    """
-    # --- Resolve the source path (local dir or HF Hub repo id) ---
+def _resolve_source(source_path):
     if os.path.isdir(source_path):
         print(f"Source path '{source_path}' is a local directory. Using it directly.")
-        source_local_path = source_path
-    else:
-        print(f"Source path '{source_path}' not found locally. Assuming it's a Hugging Face Hub repo id and attempting to download.")
-        try:
-            source_local_path = snapshot_download(source_path)
-            print(f"Model successfully downloaded to: {source_local_path}")
-        except Exception as e:
-            print(f"Error downloading from Hugging Face Hub: {e}")
-            print("Please ensure the source_path is either a valid local directory or a correct Hub repo id.")
-            return
+        return source_path
 
+    print(
+        f"Source path '{source_path}' not found locally. Assuming it's a Hugging Face "
+        f"Hub repo id and attempting to download."
+    )
+    local_path = snapshot_download(source_path)
+    print(f"Model successfully downloaded to: {local_path}")
+    return local_path
+
+
+def visual_stack_config(vision_config, projector_type="qwen3_merger"):
+    """The mm_* fields `LlavaMetaModel.__init__` needs to build the visual stack.
+
+    Without these the visual submodules are created only after the state dict
+    has been applied, so their weights are dropped as UNEXPECTED and silently
+    re-read from elsewhere. `mm_vision_tower` is rebound to the checkpoint's own
+    directory at load time; the value stored here is only a sane default.
+    """
+    return {
+        "mm_projector_type": projector_type,
+        "mm_hidden_size": vision_config.get("hidden_size"),
+        "mm_vision_select_layer": -2,
+        "mm_vision_select_feature": "patch",
+        "mm_patch_merge_type": "flat",
+        "use_mm_proj": True,
+        "eager_vision_backbone": True,
+    }
+
+
+def _write_config(source_config_path, dest_path, emit_sidecars):
+    with open(source_config_path, "r") as fp:
+        cfg = json.load(fp)
+
+    # Select the DiffusionVL config / model classes at load time.
+    cfg["model_type"] = "diffusionvl_qwen3vl"
+    cfg["architectures"] = ["DiffusionVLQwen3VLForCausalLM"]
+    cfg["mm_vision_tower"] = dest_path
+    cfg.update(visual_stack_config(cfg.get("vision_config", {})))
+
+    with open(os.path.join(dest_path, "config.json"), "w") as fp:
+        json.dump(cfg, fp, indent=2, ensure_ascii=False)
+        fp.write("\n")
+    print("  - Writing config.json (model_type -> diffusionvl_qwen3vl, + mm_* fields)")
+
+    if emit_sidecars and cfg.get("vision_config") is not None:
+        with open(os.path.join(dest_path, "vision_config.json"), "w") as fp:
+            json.dump(cfg["vision_config"], fp, indent=2)
+            fp.write("\n")
+        print("  - Writing vision_config.json (split-layout sidecar)")
+
+
+def convert_qwen3vl_to_diffusionvl(source_path, dest_path, emit_sidecars=False):
+    """Remap an upstream Qwen3-VL checkpoint into the DiffusionVL layout.
+
+    Unlike the Qwen2.5-VL converter we avoid instantiating
+    `Qwen3VLForConditionalGeneration` (memory-heavy, and absent from older
+    `transformers` releases). Reading the safetensors directly is sufficient
+    because the upstream key naming is already regular.
+    """
+    source_local_path = _resolve_source(source_path)
+    dest_path = os.path.abspath(dest_path)
     os.makedirs(dest_path, exist_ok=True)
 
     # --- Copy all non-weight configuration / tokenizer files first ---
     print("Copying all configuration and tokenizer files...")
     files_to_ignore = [".git", ".gitattributes"]
     weight_extensions = [".safetensors", ".bin", ".pth"]
-    for filename in os.listdir(source_local_path):
+    source_config_path = None
+    for filename in sorted(os.listdir(source_local_path)):
         if filename in files_to_ignore:
             continue
-        # Skip weight files and the sharded-safetensors index; we create our own.
+        # Skip weight files and any sharded index; we write our own.
         if any(filename.endswith(ext) for ext in weight_extensions):
             continue
-        if filename == "model.safetensors.index.json" or filename.endswith(".index.json"):
+        if filename.endswith(".index.json"):
             continue
 
         src_file = os.path.join(source_local_path, filename)
-        if os.path.isfile(src_file):
-            if filename == "config.json":
-                # Rewrite model_type / architectures so the DiffusionVL config
-                # class and model class are selected at load time. All other
-                # fields (vision_config, text_config, token ids, etc.) are kept.
-                with open(src_file, "r") as fp:
-                    cfg = json.load(fp)
-                cfg["model_type"] = "diffusionvl_qwen3vl"
-                cfg["architectures"] = ["DiffusionVLQwen3VLForCausalLM"]
-                with open(os.path.join(dest_path, "config.json"), "w") as fp:
-                    json.dump(cfg, fp, indent=2, ensure_ascii=False)
-                    fp.write("\n")
-                print("  - Writing config.json (model_type -> diffusionvl_qwen3vl)")
-            else:
-                print(f"  - Copying {filename}")
-                shutil.copy2(src_file, dest_path)
+        if not os.path.isfile(src_file):
+            continue
+        if filename == "config.json":
+            source_config_path = src_file
+        else:
+            print(f"  - Copying {filename}")
+            shutil.copy2(src_file, dest_path)
 
-    # --- Route tensors into four buckets by key prefix ---
+    if source_config_path is None:
+        raise FileNotFoundError(f"No config.json found in {source_local_path}")
+    _write_config(source_config_path, dest_path, emit_sidecars)
+
+    # --- Route tensors into buckets by key prefix ---
     # Upstream Qwen3-VL tensor naming (all under a top-level `model.`):
     #   model.language_model.*                       -> language backbone
     #   model.visual.merger.*                        -> main patch merger (projector)
@@ -95,13 +147,14 @@ def convert_qwen3vl_to_diffusionvl(source_path, dest_path):
         f for f in os.listdir(source_local_path) if f.endswith(".safetensors")
     )
     if not safetensors_files:
-        print("ERROR: No .safetensors weight files found in the source directory.")
-        return
+        raise FileNotFoundError(
+            f"No .safetensors weight files found in {source_local_path}"
+        )
 
-    main_state_dict = {}          # -> model.safetensors
-    vision_tower_state_dict = {}  # -> vision_tower.safetensors
-    projector_state_dict = {}     # -> projector.safetensors
-    deepstack_state_dict = {}     # -> deepstack_merger.safetensors
+    language = {}      # model.* / lm_head.*
+    vision_tower = {}  # blocks.*, patch_embed.*, pos_embed.*
+    projector = {}     # linear_fc*.*, norm.*
+    deepstack = {}     # deepstack_merger_list.*
 
     LM_PREFIX = "model.language_model."
     MERGER_PREFIX = "model.visual.merger."
@@ -115,69 +168,70 @@ def convert_qwen3vl_to_diffusionvl(source_path, dest_path):
             for key in f.keys():
                 tensor = f.get_tensor(key)
                 if key.startswith(LM_PREFIX):
-                    # Strip "model.language_model." -> "model."
-                    new_key = "model." + key[len(LM_PREFIX):]
-                    main_state_dict[new_key] = tensor
+                    language["model." + key[len(LM_PREFIX):]] = tensor
                 elif key.startswith(MERGER_PREFIX):
-                    # Strip "model.visual.merger."
-                    new_key = key[len(MERGER_PREFIX):]
-                    projector_state_dict[new_key] = tensor
+                    projector[key[len(MERGER_PREFIX):]] = tensor
                 elif key.startswith(DEEPSTACK_PREFIX):
-                    # Keep the deepstack_merger_list.N. structure, strip only "model.visual."
-                    new_key = key[len(VISUAL_PREFIX):]
-                    deepstack_state_dict[new_key] = tensor
+                    # Keep the deepstack_merger_list.N. structure.
+                    deepstack[key[len(VISUAL_PREFIX):]] = tensor
                 elif key.startswith(VISUAL_PREFIX):
-                    # Remaining visual backbone (blocks.*, patch_embed.*, pos_embed.*)
-                    new_key = key[len(VISUAL_PREFIX):]
-                    vision_tower_state_dict[new_key] = tensor
+                    vision_tower[key[len(VISUAL_PREFIX):]] = tensor
+                elif key.startswith("lm_head."):
+                    # Untied output head (present when tie_word_embeddings=False).
+                    language[key] = tensor
                 else:
                     # Unrecognized key; surface it rather than silently dropping.
                     print(f"  WARNING: unclassified tensor (skipped): {key}")
 
-    # --- Sanity report ---
-    total = (
-        len(main_state_dict)
-        + len(vision_tower_state_dict)
-        + len(projector_state_dict)
-        + len(deepstack_state_dict)
-    )
+    total = len(language) + len(vision_tower) + len(projector) + len(deepstack)
     print("\nRouting summary:")
-    print(f"  model.safetensors             (language_model): {len(main_state_dict)} tensors")
-    print(f"  vision_tower.safetensors      (visual backbone): {len(vision_tower_state_dict)} tensors")
-    print(f"  projector.safetensors         (main merger)    : {len(projector_state_dict)} tensors")
-    print(f"  deepstack_merger.safetensors  (DeepStack)      : {len(deepstack_state_dict)} tensors")
-    print(f"  total routed tensors                            : {total}")
+    print(f"  language backbone : {len(language)} tensors")
+    print(f"  visual backbone   : {len(vision_tower)} tensors")
+    print(f"  main merger       : {len(projector)} tensors")
+    print(f"  DeepStack mergers : {len(deepstack)} tensors")
+    print(f"  total routed      : {total} tensors")
 
-    # --- Save the four weight files ---
-    print("\nSaving converted weights...")
-    save_file(main_state_dict, os.path.join(dest_path, "model.safetensors"))
-    save_file(vision_tower_state_dict, os.path.join(dest_path, "vision_tower.safetensors"))
-    save_file(projector_state_dict, os.path.join(dest_path, "projector.safetensors"))
-    if deepstack_state_dict:
-        save_file(deepstack_state_dict, os.path.join(dest_path, "deepstack_merger.safetensors"))
+    # --- Write the merged, HF-loadable layout ---
+    print("\nSaving merged checkpoint...")
+    lm_shard_path = os.path.join(dest_path, LM_SHARD)
+    save_file(language, lm_shard_path)
+    print(f"  wrote {LM_SHARD} ({os.path.getsize(lm_shard_path) / 1e9:.2f} GB)")
 
-    # --- Export the vision config separately (matches the Qwen2.5-VL converter) ---
-    config_path = os.path.join(source_local_path, "config.json")
-    if os.path.exists(config_path):
-        with open(config_path, "r") as fp:
-            full_config = json.load(fp)
-        vision_config = full_config.get("vision_config")
-        if vision_config is not None:
-            with open(os.path.join(dest_path, "vision_config.json"), "w") as fp:
-                json.dump(vision_config, fp, indent=2)
-                fp.write("\n")
-            print("Saved vision_config.json")
+    visual = {VISION_MODULE_PREFIX + k: v for k, v in vision_tower.items()}
+    visual.update({VISION_MODULE_PREFIX + k: v for k, v in deepstack.items()})
+    visual.update({PROJECTOR_MODULE_PREFIX + k: v for k, v in projector.items()})
+    visual_shard_path = os.path.join(dest_path, VISUAL_SHARD)
+    save_file(visual, visual_shard_path)
+    print(f"  wrote {VISUAL_SHARD} ({os.path.getsize(visual_shard_path) / 1e9:.2f} GB)")
 
-    # Free memory before returning
-    del main_state_dict, vision_tower_state_dict, projector_state_dict, deepstack_state_dict
+    weight_map = {k: LM_SHARD for k in language}
+    weight_map.update({k: VISUAL_SHARD for k in visual})
+    total_size = os.path.getsize(lm_shard_path) + os.path.getsize(visual_shard_path)
+    with open(os.path.join(dest_path, INDEX_NAME), "w") as fp:
+        json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, fp, indent=2)
+        fp.write("\n")
+    print(f"  wrote {INDEX_NAME} ({len(weight_map)} tensors, {total_size / 1e9:.2f} GB)")
+    del visual
+
+    # A leftover unsharded model.safetensors would shadow the index.
+    leftover = os.path.join(dest_path, "model.safetensors")
+    if os.path.isfile(leftover):
+        raise FileExistsError(
+            f"{leftover} would shadow {INDEX_NAME}; remove it before converting."
+        )
+
+    if emit_sidecars:
+        print("\nSaving split-layout sidecars...")
+        save_file(vision_tower, os.path.join(dest_path, "vision_tower.safetensors"))
+        save_file(projector, os.path.join(dest_path, "projector.safetensors"))
+        if deepstack:
+            save_file(deepstack, os.path.join(dest_path, "deepstack_merger.safetensors"))
+        print("  wrote vision_tower / projector / deepstack_merger safetensors")
+
+    del language, vision_tower, projector, deepstack
 
     print(f"\nConversion successful! DiffusionVL-Qwen3VL checkpoint saved at: {dest_path}")
-    print("NOTE: Only the weight layout was converted. To actually load/run the")
-    print("      Qwen3-VL visual encoder (DeepStack, pos_embed, mrope_interleaved)")
-    print("      inside DiffusionVL, you still need to (1) upgrade transformers to a")
-    print("      release with Qwen3VLForConditionalGeneration and (2) adapt the")
-    print("      DiffusionVL visual code (qwen_vision_tower.py / qwen_projector.py /")
-    print("      llava_diffusionvl_qwenvl.py) to the Qwen3-VL visual classes.")
+    print("Load it with DiffusionVLQwen3VLForCausalLM.from_pretrained(<dest_path>).")
 
 
 if __name__ == "__main__":
@@ -196,5 +250,10 @@ if __name__ == "__main__":
         required=True,
         help="Path to save the converted DiffusionVL checkpoint.",
     )
+    parser.add_argument(
+        "--emit-sidecars",
+        action="store_true",
+        help="Also write the legacy split layout (duplicates the visual weights).",
+    )
     args = parser.parse_args()
-    convert_qwen3vl_to_diffusionvl(args.source_path, args.dest_path)
+    convert_qwen3vl_to_diffusionvl(args.source_path, args.dest_path, args.emit_sidecars)

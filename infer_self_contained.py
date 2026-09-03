@@ -21,6 +21,11 @@ from PIL import Image
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 
+QWEN_IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+LLAVA_IMAGE_PLACEHOLDER = "<image>"
+IMAGE_TOKEN_INDEX = -200
+
+
 def main():
     parser = argparse.ArgumentParser(description="DiffusionVL-Qwen3VL inference (self-contained)")
     parser.add_argument("--model_path", type=str, required=True,
@@ -51,9 +56,14 @@ def main():
         {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": args.question}]},
     ]
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    text = text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER)
+    if text.count(LLAVA_IMAGE_PLACEHOLDER) != 1:
+        raise ValueError("Expected exactly one <image> placeholder in the inference prompt")
 
     # --- Process inputs (standard processor call) ---
     inputs = processor(text=[text], images=[image], return_tensors="pt", padding=True)
+    if int((inputs["input_ids"] == IMAGE_TOKEN_INDEX).sum()) != 1:
+        raise ValueError("Processor did not convert <image> to IMAGE_TOKEN_INDEX=-200")
     inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
     # --- BD3-LM block-diffusion generation ---

@@ -1,0 +1,22 @@
+# Normalize line endings on commit and check out LF everywhere. Without this,
+# editing a file from Windows or through a tool that rewrites line endings makes
+# the whole file show up as changed, which buries real diffs.
+* text=auto eol=lf
+
+# Shell scripts and Python must stay LF to remain executable on Linux.
+*.sh text eol=lf
+*.py text eol=lf
+
+# Binary assets: never touch.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.safetensors binary
+*.bin binary
+*.pth binary
+*.pt binary
+*.tar binary
+*.gz binary
+*.zip binary

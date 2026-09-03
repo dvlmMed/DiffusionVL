@@ -38,6 +38,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast, BaseModelOutpu
 from transformers.utils import logging
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
+    Qwen3_5GatedDeltaNet,
     Qwen3_5TextModel as Qwen3_5TextModelOriginal,
     Qwen3_5PreTrainedModel,
     Qwen3_5VisionModel,
@@ -65,72 +66,96 @@ def rank0_print(*args):
 # Linear attention cache snapshot/restore utilities
 # ============================================================
 
+def _cache_layers(cache):
+    """Return the per-layer cache objects, tolerating attribute renames."""
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        layers = getattr(cache, "_layers", None)
+    return layers
+
+
+def _clone_states(states):
+    """Clone a conv/recurrent state container into a plain dict[int, Tensor|None]."""
+    if isinstance(states, dict):
+        return {idx: (t.clone() if t is not None else None) for idx, t in states.items()}
+    if isinstance(states, torch.Tensor):
+        return {0: states.clone()}
+    return {0: None}
+
+
+def _copy_flags(flags):
+    return dict(flags) if isinstance(flags, dict) else flags
+
+
+def _restore_states(layer, attr, snap):
+    """Mirror `snap` back into `layer.<attr>`.
+
+    In-place copy_ is preferred so cudagraph static addresses survive, but the
+    kernel may have replaced a state with a differently shaped tensor (e.g. the
+    record_past path grows conv_states), so fall back to assignment.
+    """
+    states = getattr(layer, attr)
+    if isinstance(states, dict):
+        for idx, snap_t in snap.items():
+            cur = states.get(idx)
+            if snap_t is None:
+                states[idx] = None
+            elif cur is not None and cur.shape == snap_t.shape:
+                cur.copy_(snap_t)
+            else:
+                states[idx] = snap_t.clone()
+    elif isinstance(states, torch.Tensor):
+        snap_t = snap.get(0)
+        if snap_t is None:
+            setattr(layer, attr, None)
+        elif states.shape == snap_t.shape:
+            states.copy_(snap_t)
+        else:
+            setattr(layer, attr, snap_t.clone())
+
+
 def snapshot_linear_cache(cache):
-    """Snapshot conv_states + recurrent_states of all linear-attention layers.
+    """Snapshot the full recurrent state of all linear-attention layers.
 
-    conv_states and recurrent_states are dict[int, Tensor] (keyed by state_idx),
-    so we deep-copy each tensor inside the dict.
-
-    Returns a dict: {layer_idx: (conv_clone, recurrent_clone, conv_init, recur_init)}.
+    Besides conv_states/recurrent_states this also captures the bookkeeping
+    flags (`is_*_initialized`, `has_previous_state`, `conv_kernel_size`), which
+    the Gated DeltaNet forward mutates and branches on. Missing any of them
+    makes a restored step read state left over from the previous denoising step.
     """
     from transformers.cache_utils import LinearAttentionCacheLayerMixin
     snapshot = {}
-    layers = getattr(cache, "layers", None)
+    layers = _cache_layers(cache)
     if layers is None:
         return snapshot
     for idx, layer in enumerate(layers):
-        if isinstance(layer, LinearAttentionCacheLayerMixin):
-            # conv_states / recurrent_states are dict[int, Tensor|None]
-            conv_snap = {}
-            if isinstance(layer.conv_states, dict):
-                for s_idx, t in layer.conv_states.items():
-                    conv_snap[s_idx] = t.clone() if t is not None else None
-            elif isinstance(layer.conv_states, torch.Tensor):
-                conv_snap[0] = layer.conv_states.clone()
-            else:
-                conv_snap[0] = None
-
-            recur_snap = {}
-            if isinstance(layer.recurrent_states, dict):
-                for s_idx, t in layer.recurrent_states.items():
-                    recur_snap[s_idx] = t.clone() if t is not None else None
-            elif isinstance(layer.recurrent_states, torch.Tensor):
-                recur_snap[0] = layer.recurrent_states.clone()
-            else:
-                recur_snap[0] = None
-
-            # conv_init / recur_init may also be dicts
-            conv_init = dict(layer.is_conv_states_initialized) if isinstance(layer.is_conv_states_initialized, dict) else layer.is_conv_states_initialized
-            recur_init = dict(layer.is_recurrent_states_initialized) if isinstance(layer.is_recurrent_states_initialized, dict) else layer.is_recurrent_states_initialized
-
-            snapshot[idx] = (conv_snap, recur_snap, conv_init, recur_init)
+        if not isinstance(layer, LinearAttentionCacheLayerMixin):
+            continue
+        snapshot[idx] = {
+            "conv_states": _clone_states(layer.conv_states),
+            "recurrent_states": _clone_states(layer.recurrent_states),
+            "is_conv_states_initialized": _copy_flags(layer.is_conv_states_initialized),
+            "is_recurrent_states_initialized": _copy_flags(layer.is_recurrent_states_initialized),
+            "has_previous_state": _copy_flags(getattr(layer, "has_previous_state", None)),
+            "conv_kernel_size": _copy_flags(getattr(layer, "conv_kernel_size", None)),
+        }
     return snapshot
 
 
 def restore_linear_cache(cache, snapshot):
-    """Restore conv_states + recurrent_states from a snapshot (in-place copy_)."""
-    layers = getattr(cache, "layers", None)
+    """Restore linear-attention layers to a state captured by snapshot_linear_cache."""
+    layers = _cache_layers(cache)
     if layers is None:
         return
-    for idx, (conv_snap, recur_snap, conv_init, recur_init) in snapshot.items():
+    for idx, state in snapshot.items():
         layer = layers[idx]
-        # Restore conv_states
-        if isinstance(layer.conv_states, dict):
-            for s_idx, t in conv_snap.items():
-                if t is not None and s_idx in layer.conv_states and layer.conv_states[s_idx] is not None:
-                    layer.conv_states[s_idx].copy_(t)
-        elif isinstance(layer.conv_states, torch.Tensor) and conv_snap.get(0) is not None:
-            layer.conv_states.copy_(conv_snap[0])
-        # Restore recurrent_states
-        if isinstance(layer.recurrent_states, dict):
-            for s_idx, t in recur_snap.items():
-                if t is not None and s_idx in layer.recurrent_states and layer.recurrent_states[s_idx] is not None:
-                    layer.recurrent_states[s_idx].copy_(t)
-        elif isinstance(layer.recurrent_states, torch.Tensor) and recur_snap.get(0) is not None:
-            layer.recurrent_states.copy_(recur_snap[0])
-        # Restore init flags
-        layer.is_conv_states_initialized = conv_init
-        layer.is_recurrent_states_initialized = recur_init
+        _restore_states(layer, "conv_states", state["conv_states"])
+        _restore_states(layer, "recurrent_states", state["recurrent_states"])
+        layer.is_conv_states_initialized = _copy_flags(state["is_conv_states_initialized"])
+        layer.is_recurrent_states_initialized = _copy_flags(state["is_recurrent_states_initialized"])
+        if state["has_previous_state"] is not None:
+            layer.has_previous_state = _copy_flags(state["has_previous_state"])
+        if state["conv_kernel_size"] is not None:
+            layer.conv_kernel_size = _copy_flags(state["conv_kernel_size"])
 
 
 def snapshot_full_attn_cache_seq_len(cache):
@@ -140,7 +165,7 @@ def snapshot_full_attn_cache_seq_len(cache):
     Returns a dict: {layer_idx: seq_length}.
     """
     lengths = {}
-    layers = getattr(cache, "layers", None)
+    layers = _cache_layers(cache)
     if layers is None:
         return lengths
     for idx, layer in enumerate(layers):
@@ -151,19 +176,27 @@ def snapshot_full_attn_cache_seq_len(cache):
 
 
 def crop_full_attn_cache(cache, lengths):
-    """Crop full-attention KV caches back to recorded lengths (undo append)."""
-    layers = getattr(cache, "layers", None)
+    """Crop full-attention KV caches back to recorded lengths (undo append).
+
+    Slicing is done here rather than through `layer.crop`, whose `max_length`
+    argument treats non-positive values as "remove N tokens" (so target 0 would
+    be a no-op) and which raises on layers that mix linear and full attention.
+    """
+    layers = _cache_layers(cache)
     if layers is None:
         return
     for idx, target_len in lengths.items():
         layer = layers[idx]
         cur_len = layer.get_seq_length() if hasattr(layer, "get_seq_length") else 0
-        if cur_len > target_len and hasattr(layer, "crop"):
-            layer.crop(target_len)
-        elif cur_len > target_len and hasattr(layer, "keys") and layer.keys is not None:
-            # Manual crop for DynamicLayer
-            layer.keys = layer.keys[:, :, :target_len, :]
-            layer.values = layer.values[:, :, :target_len, :]
+        if cur_len <= target_len:
+            continue
+        keys = getattr(layer, "keys", None)
+        if keys is None:
+            continue
+        layer.keys = keys[..., :target_len, :]
+        layer.values = layer.values[..., :target_len, :]
+        if hasattr(layer, "cumulative_length"):
+            layer.cumulative_length = target_len
 
 
 # ============================================================
@@ -376,25 +409,171 @@ class DiffusionVLQwen3_5Attention(Qwen3_5Attention):
 # Text Model (hybrid: replaces full-attn layers, keeps linear layers)
 # ============================================================
 
+def block_bidirectional_delta_read(query, key, value, g, beta, initial_state=None,
+                                   valid_mask=None, causal=False):
+    """Delta-rule read over one diffusion block, order-free inside the block.
+
+    Mirror of the training-side implementation in
+    train/llava/model/language_model/llava_diffusionvl_qwen3_5.py; the two must
+    stay numerically identical or a model trained with
+    bd3lm_linear_block_bidirectional will be evaluated under a different operator.
+
+    The stock chunk kernel solves (I + L) U = diag(b)(V - diag(e^G) K S0) with L
+    *strictly lower triangular*: token t only erases what tokens < t wrote, and
+    only reads their writes. Dropping the triangularity makes the block's update
+    vectors solve jointly, which turns the delta rule's online least squares into
+    a batch least squares over the block -- the same thing block_diff_mask's
+    block-diagonal gives the full-attention layers.
+
+    Two pieces are deliberately left causal:
+      * the cross-block term keeps its e^{G_t} decay on S0, so history is still
+        seen block-causally;
+      * nothing here writes state, so memory is still built left to right.
+
+    Well-posedness: keys are l2-normed, so with D_ts = exp(-|G_t - G_s|) (the
+    symmetric extension of the kernel's own decay, and a Laplacian kernel on the
+    points G_t) M = D (*) KK^T is PSD with unit diagonal by the Schur product
+    theorem. A = diag(1/b) + offdiag(M) equals diag(b)^-1 (I + L), and its
+    diagonal exceeds M's by at least the beta clamp, so A is positive definite.
+
+    Args:
+        query, key: (batch, length, heads, head_k_dim)
+        value:      (batch, length, heads, head_v_dim)
+        g, beta:    (batch, length, heads)
+        initial_state: (batch, heads, head_k_dim, head_v_dim) or None
+        valid_mask: (batch, length) bool; False entries neither read nor write.
+        causal: restrict D to its lower triangle, reproducing the stock kernel
+            exactly. Only used by tests to pin that equivalence.
+
+    Returns:
+        (batch, length, heads, head_v_dim) in query's dtype.
+    """
+    from transformers.models.qwen3_5.modeling_qwen3_5 import l2norm
+
+    initial_dtype = query.dtype
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        q, k, v, b, a = [x.transpose(1, 2).contiguous().float()
+                         for x in (query, key, value, beta, g)]
+        q = l2norm(q, dim=-1, eps=1e-6) * (q.shape[-1] ** -0.5)
+        k = l2norm(k, dim=-1, eps=1e-6)
+
+        length = k.shape[-2]
+        cum_g = a.cumsum(dim=-1)
+        delta_g = cum_g.unsqueeze(-1) - cum_g.unsqueeze(-2)
+        decay = delta_g.tril().exp().tril() if causal else (-delta_g.abs()).exp()
+
+        eye = torch.eye(length, dtype=torch.bool, device=k.device)
+        coupling = ((k @ k.transpose(-1, -2)) * decay).masked_fill(eye, 0)
+
+        rhs = v
+        if initial_state is not None:
+            state = initial_state.to(v.dtype)
+            rhs = rhs - (k * cum_g.exp().unsqueeze(-1)) @ state
+
+        if valid_mask is not None:
+            live = valid_mask.to(torch.bool).unsqueeze(1)
+            coupling = coupling * (live.unsqueeze(-1) & live.unsqueeze(-2))
+            rhs = rhs * live.unsqueeze(-1)
+
+        # 1/beta on the diagonal is exactly diag(b)^-1 (I + L)'s diagonal; the
+        # clamp keeps it strictly above M's diagonal so A stays invertible even
+        # when beta saturates.
+        system = coupling + torch.diag_embed(1.0 / b.clamp(1e-6, 1.0 - 1e-6))
+        updates = torch.linalg.solve(system, rhs)
+
+        out = ((q @ k.transpose(-1, -2)) * decay) @ updates
+        if initial_state is not None:
+            out = out + (q * cum_g.exp().unsqueeze(-1)) @ state
+
+    return out.transpose(1, 2).contiguous().to(initial_dtype)
+
+
+class DiffusionVLQwen3_5GatedDeltaNet(Qwen3_5GatedDeltaNet):
+    """Gated DeltaNet that can read a diffusion block without an internal order.
+
+    Identical to the stock module unless `set_bd3lm_block_read` is called, which
+    only `generate_with_bd3lm` does, and only around denoising passes. Committing
+    a block stays on the stock kernel so the state handed to the next block is
+    built by the same left-to-right scan training's x0 half uses.
+    """
+
+    def __init__(self, config, layer_idx):
+        super().__init__(config, layer_idx)
+        self._bd3lm_block_read = None
+
+    def set_bd3lm_block_read(self, block_size):
+        self._bd3lm_block_read = block_size
+
+    def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+        if self._bd3lm_block_read is None:
+            return super().forward(
+                hidden_states, cache_params=cache_params,
+                attention_mask=attention_mask, **kwargs)
+        # Swap the kernel for the duration of the call rather than rebinding it
+        # on the module, so nothing outside this forward sees a patched layer.
+        stock_rule = self.chunk_gated_delta_rule
+        self.chunk_gated_delta_rule = self._block_read_rule
+        try:
+            return super().forward(
+                hidden_states, cache_params=cache_params,
+                attention_mask=attention_mask, **kwargs)
+        finally:
+            self.chunk_gated_delta_rule = stock_rule
+
+    def _block_read_rule(self, query, key, value, g, beta, initial_state=None,
+                         output_final_state=False, **kwargs):
+        """Stand-in for chunk_gated_delta_rule during a BD3-LM denoising pass."""
+        length = query.shape[1]
+        if length > self._bd3lm_block_read:
+            raise ValueError(
+                f"Block read expects at most one diffusion block "
+                f"({self._bd3lm_block_read} tokens), got {length}")
+
+        out = block_bidirectional_delta_read(
+            query, key, value, g, beta, initial_state=initial_state)
+
+        # A denoising read writes no memory, so hand the caller back the state it
+        # came in with. generate_with_bd3lm restores the snapshot before every
+        # pass anyway; returning the input state just keeps the cache coherent for
+        # anyone who does not.
+        if not output_final_state:
+            return out, None
+        if initial_state is not None:
+            return out, initial_state
+        zeros = torch.zeros(query.shape[0], query.shape[2], query.shape[3], value.shape[3],
+                            dtype=torch.float32, device=query.device)
+        return out, zeros
+
+
 class DiffusionVLQwen3_5TextModel(Qwen3_5TextModelOriginal):
-    """Hybrid text model: non-causal full attention + stock linear attention.
+    """Hybrid text model: non-causal full attention + block-aware linear attention.
 
     For full-attention layers, we replace self_attn with DiffusionVLQwen3_5Attention
-    (is_causal=False + store_kv hook). Linear-attention layers (Gated DeltaNet)
-    are kept as-is — their recurrence is inherently causal, and we handle the
-    cache write problem via snapshot-restore in generate_with_bd3lm.
+    (is_causal=False + store_kv hook). Linear-attention layers get
+    DiffusionVLQwen3_5GatedDeltaNet, which is the stock recurrence until a block
+    read is installed; the cache write problem is handled via snapshot-restore in
+    generate_with_bd3lm either way.
     """
 
     def __init__(self, config):
         super().__init__(config)
 
-        # Replace only full-attention layers' self_attn
         layer_types = getattr(config, "layer_types", [])
         for layer_idx, layer in enumerate(self.layers):
-            if layer_idx < len(layer_types) and layer_types[layer_idx] == "full_attention":
-                if hasattr(layer, "self_attn"):
-                    original_layer_idx = layer.self_attn.layer_idx
-                    layer.self_attn = DiffusionVLQwen3_5Attention(config, layer_idx=original_layer_idx)
+            layer_type = layer_types[layer_idx] if layer_idx < len(layer_types) else "full_attention"
+            if layer_type == "full_attention" and hasattr(layer, "self_attn"):
+                original_layer_idx = layer.self_attn.layer_idx
+                layer.self_attn = DiffusionVLQwen3_5Attention(config, layer_idx=original_layer_idx)
+            elif layer_type == "linear_attention" and hasattr(layer, "linear_attn"):
+                original_layer_idx = layer.linear_attn.layer_idx
+                layer.linear_attn = DiffusionVLQwen3_5GatedDeltaNet(config, layer_idx=original_layer_idx)
+
+    def set_bd3lm_block_read(self, block_size):
+        """Install (or clear) the order-free block read on every linear layer."""
+        for layer in self.layers:
+            attn = getattr(layer, "linear_attn", None)
+            if isinstance(attn, DiffusionVLQwen3_5GatedDeltaNet):
+                attn.set_bd3lm_block_read(block_size)
 
     def forward(
         self,
@@ -507,6 +686,113 @@ class DiffusionVLQwen3_5Model(DiffusionVLQwen3_5TextModel):
 # Multimodal input preparation (LLaVA-style, NO DeepStack)
 # ============================================================
 
+def build_qwen3_5_mrope_position_ids(attention_mask, visual_spans, visual_grids,
+                                     spatial_merge_size):
+    """Build Qwen3.5's (4, B, S) "text + temporal + height + width" position IDs.
+
+    Mirrored from the training side (`llava/model/llava_arch.py`); the two must
+    agree or sampling sees position encodings the model never trained under.
+    Visual splicing happens on embeddings, so by this point the image token is
+    gone and the IDs cannot be recovered from `input_ids` -- they are rebuilt
+    here from the spans the splice recorded. Text advances linearly; a visual
+    span follows Qwen3.5's T/H/W mesh and pushes the following text forward by
+    max(H, W). The text axis is the plain running index and only feeds
+    mask/cache bookkeeping.
+    """
+    if attention_mask is None or attention_mask.dim() != 2:
+        raise ValueError("Qwen3.5 MRoPE requires a 2D attention mask")
+    if spatial_merge_size <= 0:
+        raise ValueError(f"spatial_merge_size must be positive, got {spatial_merge_size}")
+
+    batch_size, padded_length = attention_mask.shape
+    position_ids = torch.zeros(
+        (4, batch_size, padded_length), dtype=torch.long, device=attention_mask.device
+    )
+
+    for batch_idx in range(batch_size):
+        spans = visual_spans[batch_idx]
+        grids = visual_grids[batch_idx]
+        if len(spans) != len(grids):
+            raise ValueError(
+                f"Qwen3.5 visual span/grid mismatch for sample {batch_idx}: "
+                f"{len(spans)} spans vs {len(grids)} grids"
+            )
+
+        valid_mask = attention_mask[batch_idx].bool()
+        valid_length = int(valid_mask.sum().item())
+        sample_positions = []
+        cursor = 0
+        current_pos = 0
+
+        for (span_start, span_end), grid_thw in zip(spans, grids):
+            span_start = min(int(span_start), valid_length)
+            span_end = min(int(span_end), valid_length)
+            if span_start < cursor or span_end < span_start:
+                raise ValueError(
+                    f"Invalid Qwen3.5 visual span {(span_start, span_end)} "
+                    f"for sample {batch_idx}"
+                )
+
+            text_length = span_start - cursor
+            if text_length:
+                text_pos = torch.arange(
+                    current_pos, current_pos + text_length,
+                    dtype=torch.long, device=attention_mask.device,
+                )
+                sample_positions.append(text_pos.unsqueeze(0).expand(3, -1))
+                current_pos += text_length
+
+            visual_length = span_end - span_start
+            if visual_length:
+                grid = torch.as_tensor(grid_thw, device=attention_mask.device)
+                grid_t = int(grid[0].item())
+                grid_h = int(grid[1].item()) // spatial_merge_size
+                grid_w = int(grid[2].item()) // spatial_merge_size
+                expected_visual_length = grid_t * grid_h * grid_w
+                if visual_length > expected_visual_length:
+                    raise ValueError(
+                        f"Qwen3.5 visual span length {visual_length} exceeds grid-derived "
+                        f"length {expected_visual_length} for sample {batch_idx}"
+                    )
+
+                temporal = torch.arange(grid_t, device=attention_mask.device)
+                height = torch.arange(grid_h, device=attention_mask.device) + current_pos
+                width = torch.arange(grid_w, device=attention_mask.device) + current_pos
+                t_grid, h_grid, w_grid = torch.meshgrid(temporal, height, width, indexing="ij")
+                vision_pos = torch.stack([t_grid, h_grid, w_grid], dim=0).reshape(3, -1)
+                vision_pos[0] += current_pos
+                sample_positions.append(vision_pos[:, :visual_length])
+                current_pos += max(grid_h, grid_w)
+
+            cursor = span_end
+
+        trailing_text_length = valid_length - cursor
+        if trailing_text_length:
+            text_pos = torch.arange(
+                current_pos, current_pos + trailing_text_length,
+                dtype=torch.long, device=attention_mask.device,
+            )
+            sample_positions.append(text_pos.unsqueeze(0).expand(3, -1))
+
+        sample_position_ids = (
+            torch.cat(sample_positions, dim=1) if sample_positions
+            else torch.empty((3, 0), dtype=torch.long, device=attention_mask.device)
+        )
+        if sample_position_ids.shape[1] != valid_length:
+            raise ValueError(
+                f"Qwen3.5 MRoPE length mismatch for sample {batch_idx}: "
+                f"built {sample_position_ids.shape[1]}, expected {valid_length}"
+            )
+        text_axis = torch.arange(
+            valid_length, dtype=torch.long, device=attention_mask.device
+        ).unsqueeze(0)
+        position_ids[:, batch_idx, valid_mask] = torch.cat(
+            [text_axis, sample_position_ids], dim=0
+        )
+
+    return position_ids
+
+
 def prepare_inputs_labels_for_multimodal(
     model_self, input_ids, position_ids, attention_mask, past_key_values,
     labels, images, modalities=None, image_grid_thws=None,
@@ -542,14 +828,11 @@ def prepare_inputs_labels_for_multimodal(
 
     _attention_mask = attention_mask
     _labels = labels
-    _position_ids = position_ids
 
     if attention_mask is None:
         attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
     else:
         attention_mask = attention_mask.bool()
-    if position_ids is None:
-        position_ids = torch.arange(0, input_ids.shape[1], dtype=torch.long, device=input_ids.device)
     if labels is None:
         labels = torch.full_like(input_ids, IGNORE_INDEX)
 
@@ -558,6 +841,10 @@ def prepare_inputs_labels_for_multimodal(
 
     new_input_embeds = []
     new_labels = []
+    # Offsets of each visual run within the unpadded, spliced sequence, plus the
+    # matching pre-merge grid. Needed to rebuild the MRoPE IDs below.
+    per_batch_visual_spans = []
+    per_batch_visual_grids = []
     cur_image_idx = 0
     for batch_idx, cur_input_ids in enumerate(input_ids):
         num_images = (cur_input_ids == IMAGE_TOKEN_INDEX).sum()
@@ -568,6 +855,8 @@ def prepare_inputs_labels_for_multimodal(
             new_input_embeds.append(cur_embeds)
             new_labels.append(labels[batch_idx])
             cur_image_idx += 1
+            per_batch_visual_spans.append([])
+            per_batch_visual_grids.append([])
             continue
 
         image_token_indices = [-1] + torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist() + [cur_input_ids.shape[0]]
@@ -582,25 +871,34 @@ def prepare_inputs_labels_for_multimodal(
         cur_input_embeds_no_im = torch.split(cur_input_embeds, split_sizes_text, dim=0)
         cur_new_input_embeds = []
         cur_new_labels = []
+        visual_spans = []
+        batch_visual_grids = []
 
+        running_len = 0
         for i in range(num_images + 1):
             cur_new_input_embeds.append(cur_input_embeds_no_im[i])
             cur_new_labels.append(cur_labels_noim[i])
+            running_len += cur_input_embeds_no_im[i].shape[0]
             if i < num_images:
                 try:
                     cur_image_features = image_features[cur_image_idx]
                 except IndexError:
                     cur_image_features = image_features[cur_image_idx - 1]
+                batch_visual_grids.append(image_grid_thw[cur_image_idx])
                 cur_image_idx += 1
                 cur_new_input_embeds.append(cur_image_features)
                 n_vis = cur_image_features.shape[0]
                 cur_new_labels.append(torch.full((n_vis,), IGNORE_INDEX, device=cur_labels.device, dtype=cur_labels.dtype))
+                visual_spans.append((running_len, running_len + n_vis))
+                running_len += n_vis
 
         cur_new_input_embeds = [x.to(model_self.device) for x in cur_new_input_embeds]
         cur_new_input_embeds = torch.cat(cur_new_input_embeds)
         cur_new_labels = torch.cat(cur_new_labels)
         new_input_embeds.append(cur_new_input_embeds)
         new_labels.append(cur_new_labels)
+        per_batch_visual_spans.append(visual_spans)
+        per_batch_visual_grids.append(batch_visual_grids)
 
     tokenizer_model_max_length = getattr(model_self.config, "tokenizer_model_max_length", None) or getattr(model_self.config, "model_max_length", None)
     new_input_embeds = [x[:tokenizer_model_max_length] for x in new_input_embeds]
@@ -612,7 +910,6 @@ def prepare_inputs_labels_for_multimodal(
     new_input_embeds_padded = []
     new_labels_padded = torch.full((batch_size, max_len), IGNORE_INDEX, dtype=new_labels[0].dtype, device=new_labels[0].device)
     attention_mask = torch.zeros((batch_size, max_len), dtype=torch.bool, device=attention_mask.device)
-    position_ids = torch.zeros((batch_size, max_len), dtype=position_ids.dtype, device=position_ids.device)
 
     for i, (cur_new_embed, cur_new_labels) in enumerate(zip(new_input_embeds, new_labels)):
         cur_len = cur_new_embed.shape[0]
@@ -621,7 +918,6 @@ def prepare_inputs_labels_for_multimodal(
         if cur_len > 0:
             new_labels_padded[i, :cur_len] = cur_new_labels
             attention_mask[i, :cur_len] = True
-            position_ids[i, :cur_len] = torch.arange(0, cur_len, dtype=position_ids.dtype, device=position_ids.device)
 
     new_input_embeds = torch.stack(new_input_embeds_padded, dim=0)
 
@@ -629,10 +925,19 @@ def prepare_inputs_labels_for_multimodal(
         new_labels = None
     else:
         new_labels = new_labels_padded
-    if _attention_mask is None:
-        attention_mask = None
-    if _position_ids is None:
-        position_ids = None
+
+    # The visual tokens' T/H/W mesh cannot be expressed by a flat index, so the
+    # MRoPE IDs are always rebuilt here and the padding mask is always kept --
+    # unlike the generic LLaVA path, which drops both when the caller passed
+    # none. `attention_mask` still holds the padded validity mask at this point.
+    position_ids = build_qwen3_5_mrope_position_ids(
+        attention_mask=attention_mask,
+        visual_spans=per_batch_visual_spans,
+        visual_grids=per_batch_visual_grids,
+        spatial_merge_size=int(spatial_merge_size),
+    )
+    if _attention_mask is not None:
+        attention_mask = attention_mask.to(dtype=_attention_mask.dtype)
 
     return None, position_ids, attention_mask, past_key_values, new_input_embeds, new_labels
 
@@ -661,6 +966,10 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.mask_token_id = getattr(config, "mask_token_id", 248319)
         self.block_size = getattr(config, "bd3lm_block_size", 8)
+        # Must match how the checkpoint was trained: a model fine-tuned with the
+        # order-free block read has to be sampled with it too.
+        self.block_read = self.block_size if getattr(
+            config, "bd3lm_linear_block_bidirectional", False) else None
         self.post_init()
 
     def tie_weights(self, *args, **kwargs):
@@ -721,7 +1030,10 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
         attention_mask = kwargs.pop("attention_mask", None)
 
         if images is not None:
-            (_, _, _, _, inputs_embeds, _) = prepare_inputs_labels_for_multimodal(
+            # Keep the MRoPE coordinates the splice built: the visual tokens'
+            # T/H/W mesh cannot be recovered from a flat arange, so dropping
+            # them here would make sampling disagree with training.
+            (_, position_ids, _, _, inputs_embeds, _) = prepare_inputs_labels_for_multimodal(
                 self.model, inputs, position_ids, attention_mask, None, None,
                 images, image_grid_thws=image_grid_thws)
         else:
@@ -730,10 +1042,11 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
         kwargs.pop("input_ids", None)
         return self.generate_with_bd3lm(
             inputs_embeds=inputs_embeds, gen_length=gen_length, steps=steps,
-            temperature=temperature, **kwargs)
+            temperature=temperature, position_ids=position_ids, **kwargs)
 
     @torch.no_grad()
-    def generate_with_bd3lm(self, inputs_embeds, gen_length=256, steps=8, temperature=0.0, **kwargs):
+    def generate_with_bd3lm(self, inputs_embeds, gen_length=256, steps=8, temperature=0.0,
+                            position_ids=None, **kwargs):
         """BD3-LM block diffusion with snapshot-restore for linear attention cache."""
         device = inputs_embeds.device
         batch_size = inputs_embeds.shape[0]
@@ -764,7 +1077,47 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
         if is_full_diffusion:
             block_diffusion_mask = block_diffusion_mask[:, :, :total_length, :total_length]
 
-        position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
+        if position_ids is None:
+            position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
+        else:
+            # The caller supplies MRoPE coordinates for the prompt only; the
+            # generated tail is pure text, so every axis continues linearly from
+            # the largest position the prompt reached.
+            position_ids = position_ids.to(device=device, dtype=torch.long)
+            if position_ids.shape[-1] != prompt_len:
+                raise ValueError(
+                    f"Prompt position_ids length {position_ids.shape[-1]} "
+                    f"does not match prompt length {prompt_len}"
+                )
+            generation_length = total_length - prompt_len
+            if position_ids.ndim == 3:
+                if position_ids.shape[1] != batch_size:
+                    raise ValueError(
+                        f"Expected position_ids batch {batch_size}, "
+                        f"got {position_ids.shape[1]}"
+                    )
+                next_position = position_ids.amax(dim=(0, 2)) + 1
+                generated_positions = (
+                    next_position[:, None]
+                    + torch.arange(generation_length, device=device)[None, :]
+                )
+                generated_positions = generated_positions.unsqueeze(0).expand(
+                    position_ids.shape[0], -1, -1
+                )
+                position_ids = torch.cat([position_ids, generated_positions], dim=-1)
+            elif position_ids.ndim == 2:
+                if position_ids.shape[0] != batch_size:
+                    raise ValueError(
+                        f"Expected position_ids batch {batch_size}, got {position_ids.shape[0]}"
+                    )
+                next_position = position_ids.amax(dim=1) + 1
+                generated_positions = (
+                    next_position[:, None]
+                    + torch.arange(generation_length, device=device)[None, :]
+                )
+                position_ids = torch.cat([position_ids, generated_positions], dim=-1)
+            else:
+                raise ValueError(f"Expected 2D or 3D position_ids, got {position_ids.ndim}D")
 
         prefill_blocks = prompt_len // block_size
         prefill_length = prefill_blocks * block_size
@@ -776,7 +1129,7 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
             prefill_embeds = x_embeds[:, :prefill_length]
             prefill_mask = block_diffusion_mask[:, :, :prefill_length, :prefill_length]
             model_mask = {"full_attention": prefill_mask, "linear_attention": None}
-            prefill_pos_ids = position_ids[:, :prefill_length]
+            prefill_pos_ids = position_ids[..., :prefill_length]
 
             self.model(
                 inputs_embeds=prefill_embeds, attention_mask=model_mask,
@@ -784,6 +1137,7 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
                 use_cache=True, store_kv=True)
 
         num_transfer_tokens = self._get_num_transfer_tokens(block_size, steps)
+        eos_token_ids = self._normalize_eos_token_ids(kwargs.get("eos_token_id", 248044))
 
         for block_idx in range(prefill_blocks, num_blocks):
             block_start = block_idx * block_size
@@ -793,7 +1147,7 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
             cur_block_ids = x_ids[:, block_start:block_end]
 
             cur_mask = block_diffusion_mask[:, :, block_start:block_end, :block_end]
-            cur_pos_ids = position_ids[:, block_start:block_end]
+            cur_pos_ids = position_ids[..., block_start:block_end]
             model_mask = {"full_attention": cur_mask, "linear_attention": None}
 
             # Snapshot linear cache + full-attn cache length BEFORE denoising
@@ -815,10 +1169,14 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
                     break
 
                 # Trial forward (writes to both linear + full-attn cache)
-                outputs = self.model(
-                    inputs_embeds=cur_block_embeds, attention_mask=model_mask,
-                    position_ids=cur_pos_ids, past_key_values=past_key_values,
-                    use_cache=True, store_kv=False)
+                self.model.set_bd3lm_block_read(self.block_read)
+                try:
+                    outputs = self.model(
+                        inputs_embeds=cur_block_embeds, attention_mask=model_mask,
+                        position_ids=cur_pos_ids, past_key_values=past_key_values,
+                        use_cache=True, store_kv=False)
+                finally:
+                    self.model.set_bd3lm_block_read(None)
                 logits = self.lm_head(outputs[0]).float()
 
                 top_k = kwargs.get("top_k", 0)
@@ -859,12 +1217,16 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
             x_embeds[:, block_start:block_end] = cur_block_embeds
             x_ids[:, block_start:block_end] = cur_block_ids
 
-            if block_end > prompt_len:
-                gen_start = max(prompt_len, block_start)
-                gen_ids_check = x_ids[:, gen_start:block_end]
-                eos_token_id = kwargs.get("eos_token_id", 248044)
-                if eos_token_id in gen_ids_check:
-                    break
+            if (
+                eos_token_ids
+                and block_end > prompt_len
+                and bool(
+                    self._rows_finished_by_eos(
+                        x_ids[:, prompt_len:block_end], eos_token_ids
+                    ).all()
+                )
+            ):
+                break
 
         return x_ids[:, prompt_len:prompt_len + gen_length]
 
@@ -905,6 +1267,35 @@ class DiffusionVLQwen3_5ForConditionalGeneration(DiffusionVLQwen3_5PreTrainedMod
             token = torch.multinomial(probs, num_samples=1)
             token_prob = torch.gather(probs, -1, token)
         return token.view(*orig_shape), token_prob.view(*orig_shape)
+
+    @staticmethod
+    def _normalize_eos_token_ids(eos_token_id):
+        if eos_token_id is None:
+            return []
+        if isinstance(eos_token_id, (list, tuple, set)):
+            raw_ids = list(eos_token_id)
+        else:
+            raw_ids = [eos_token_id]
+        eos_ids = []
+        for token_id in raw_ids:
+            try:
+                value = int(token_id)
+            except (TypeError, ValueError):
+                continue
+            if value >= 0:
+                eos_ids.append(value)
+        return eos_ids
+
+    @staticmethod
+    def _rows_finished_by_eos(token_ids, eos_token_ids):
+        finished = torch.zeros(
+            token_ids.shape[0], dtype=torch.bool, device=token_ids.device
+        )
+        if not eos_token_ids or token_ids.numel() == 0:
+            return finished
+        for eos_id in eos_token_ids:
+            finished |= (token_ids == eos_id).any(dim=-1)
+        return finished
 
     @staticmethod
     def _get_num_transfer_tokens(block_length, steps):

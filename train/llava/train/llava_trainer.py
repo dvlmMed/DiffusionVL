@@ -26,6 +26,25 @@ if is_datasets_available():
 
 from llava.utils import rank0_print
 
+# transformers 5.x `_get_tied_weight_keys` assumes `_tied_weights_keys` is a
+# dict and calls `.keys()`. Older DiffusionVL classes still use a list
+# (HF 4.x style), which crashes checkpoint save. Accept both shapes.
+import transformers.modeling_utils as _hf_modeling_utils
+
+_orig_get_tied_weight_keys = _hf_modeling_utils._get_tied_weight_keys
+
+
+def _get_tied_weight_keys_compat(module):
+    tied_weight_keys = []
+    for name, submodule in module.named_modules():
+        tied = getattr(submodule, "_tied_weights_keys", None) or {}
+        keys = tied.keys() if isinstance(tied, dict) else tied
+        tied_weight_keys.extend([f"{name}.{k}" if name else k for k in keys])
+    return tied_weight_keys
+
+
+_hf_modeling_utils._get_tied_weight_keys = _get_tied_weight_keys_compat
+
 
 def maybe_zero_3(param, ignore_status=False, name=None):
     from deepspeed import zero
@@ -531,6 +550,41 @@ class LLaVATrainer(Trainer):
         if getattr(self.args, "tune_mm_mlp_adapter", False):
             pass
         else:
+            self._retarget_vision_tower_config(output_dir)
             super(LLaVATrainer, self)._save(output_dir, state_dict)
+            self._save_image_processor(output_dir)
+
+    def _retarget_vision_tower_config(self, output_dir: Optional[str]):
+        """Point `mm_vision_tower` at this checkpoint rather than its ancestor.
+
+        Inherited from the checkpoint we fine-tuned from, the field would keep
+        naming that older directory, so anything reading it literally would pull
+        in the pre-finetuning vision tower.
+        """
+        if output_dir is None:
+            return
+        config = getattr(self.model, "config", None)
+        if config is not None and getattr(config, "mm_vision_tower", None):
+            config.mm_vision_tower = os.path.abspath(output_dir)
+
+    def _save_image_processor(self, output_dir: Optional[str]):
+        """Write preprocessor_config.json so the checkpoint stands on its own.
+
+        The Trainer only persists the tokenizer, which leaves a saved checkpoint
+        unloadable by the vision tower (it reads the image processor from the
+        checkpoint directory).
+        """
+        if output_dir is None or not self.args.should_save:
+            return
+        vision_tower = None
+        if hasattr(self.model, "get_vision_tower"):
+            vision_tower = self.model.get_vision_tower()
+        image_processor = getattr(vision_tower, "image_processor", None)
+        if image_processor is None:
+            return
+        try:
+            image_processor.save_pretrained(output_dir)
+        except Exception as exc:
+            rank0_print(f"WARNING: could not save the image processor to {output_dir}: {exc}")
 
 

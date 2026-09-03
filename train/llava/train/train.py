@@ -48,6 +48,7 @@ from llava.train.llava_trainer import LLaVATrainer
 
 from llava import conversation as conversation_lib
 from llava.model import *
+from llava.model.model_family import QWEN_FAMILIES
 from llava.mm_utils import process_highres_image, process_anyres_image, process_highres_image_crop_split, tokenizer_image_token
 from llava.utils import rank0_print, process_video_with_pyav, process_video_with_decord, rank_print
 
@@ -78,6 +79,23 @@ class ModelArguments:
     bd3lm_block_aligned_eos: bool = field(
         default=True,
         metadata={"help": "padding eos to block boundary"}
+    )
+
+    bd3lm_linear_x0_conditioning: bool = field(
+        default=True,
+        metadata={"help": "Hybrid models only (Qwen3.5): give linear-attention layers the same "
+                          "xt->x0 conditioning that block_diff_mask gives full-attention layers. "
+                          "Set False to restore the old behaviour where linear layers stream over "
+                          "the packed [xt ; x0] sequence and never see x0."}
+    )
+
+    bd3lm_linear_block_bidirectional: bool = field(
+        default=False,
+        metadata={"help": "Hybrid models only (Qwen3.5): also give linear-attention layers "
+                          "block_diff_mask's block-diagonal, by solving each block's delta-rule "
+                          "updates jointly instead of left to right. Requires "
+                          "bd3lm_linear_x0_conditioning. Changes the operator the pretrained "
+                          "linear weights were trained under, so it is off by default."}
     )
 
     mm_tunable_parts: Optional[str] = field(
@@ -177,6 +195,11 @@ class TrainingArguments(transformers.TrainingArguments):
     verbose_logging: bool = field(default=False)
     attn_implementation: str = field(default="flash_attention_2", metadata={"help": "Use transformers attention implementation."})
     use_conversation_mask: bool=field(default=True)
+    epoch_fit_infer: bool = field(default=False, metadata={"help": "Run a train-set boxed probe at the end of each epoch."})
+    epoch_fit_data_path: Optional[str] = field(default=None, metadata={"help": "ShareGPT json for the epoch-end probe. Defaults to --data_path."})
+    epoch_fit_num_samples: int = field(default=100)
+    epoch_fit_gen_length: int = field(default=512)
+    epoch_fit_steps: int = field(default=8)
 
 
 def maybe_zero_3(param, ignore_status=False, name=None):
@@ -1355,6 +1378,13 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
         overwrite_config["bd3lm_sampling_eps_max"] = 1.0
         overwrite_config["bd3lm_antithetic_sampling"] = True
         overwrite_config["model_max_length"] = training_args.model_max_length
+        overwrite_config["bd3lm_linear_x0_conditioning"] = model_args.bd3lm_linear_x0_conditioning
+        rank0_print(f"   - Linear-attention x0 conditioning: {model_args.bd3lm_linear_x0_conditioning}")
+        # Only written when opted into, so configs of runs that do not use it --
+        # every Qwen3-VL run included -- stay exactly as they were.
+        if model_args.bd3lm_linear_block_bidirectional:
+            overwrite_config["bd3lm_linear_block_bidirectional"] = True
+            rank0_print("   - Linear-attention intra-block bidirectional: True")
 
     if any(
         [
@@ -1419,7 +1449,9 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
             **customized_kwargs,
         )
     elif model_args.vision_tower is not None:
-        if "qwen" in model_args.model_name_or_path.lower():
+        force_type = (model_args.force_model_type or "").lower()
+        # Path may not contain "qwen" (e.g. global_step_*_diffusionvl); honor force_model_type.
+        if "qwen" in model_args.model_name_or_path.lower() or force_type in QWEN_FAMILIES:
 
             if model_args.force_model_type is not None:
                 rank0_print(f"Using force_model_type: {model_args.force_model_type}")
@@ -1429,8 +1461,11 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
                 is_diffusionvl_qwen = model_args.force_model_type == "diffusionvl_qwen"
                 is_llava_qwen = model_args.force_model_type == "llava_qwen"
             else:
-                raise ValueError(f"Unknown model type: {model_args.force_model_type}")
-
+                raise ValueError(
+                    "force_model_type is required for Qwen-family multimodal models. "
+                    "Options: diffusionvl_qwenvl, diffusionvl_qwen3vl, diffusionvl_qwen3_5, "
+                    "diffusionvl_qwen, llava_qwen"
+                )
 
             if is_diffusionvl_qwen3_5:
                 rank0_print("Loading DiffusionVL-Qwen3.5 (hybrid Gated DeltaNet + full attention + BD3-LM)")
@@ -1627,9 +1662,10 @@ def train(attn_implementation=None):
         rank0_print("Adding LoRA adapters...")
         model = get_peft_model(model, lora_config)
 
+    force_type = (model_args.force_model_type or "").lower()
     if "mistral" in model_args.model_name_or_path.lower() or "mixtral" in model_args.model_name_or_path.lower() or "zephyr" in model_args.model_name_or_path.lower():
         tokenizer = transformers.AutoTokenizer.from_pretrained(model_args.model_name_or_path, cache_dir=training_args.cache_dir, model_max_length=training_args.model_max_length, padding_side="left")
-    elif "qwen" in model_args.model_name_or_path.lower():
+    elif "qwen" in model_args.model_name_or_path.lower() or force_type in QWEN_FAMILIES:
         tokenizer = transformers.AutoTokenizer.from_pretrained(model_args.model_name_or_path, cache_dir=training_args.cache_dir, model_max_length=training_args.model_max_length, padding_side="right")
     elif (
         "wizardlm-2" in model_args.model_name_or_path.lower()
@@ -1648,7 +1684,7 @@ def train(attn_implementation=None):
             use_fast=False,
         )
     else:
-        raise ValueError(f"Unknown tokenizer")
+        raise ValueError(f"Unknown tokenizer for model path: {model_args.model_name_or_path}")
 
     rank0_print(f"Prompt version: {model_args.version}")
     if model_args.version == "v0":
@@ -1795,6 +1831,25 @@ def train(attn_implementation=None):
     setattr(training_args, "use_webdataset", getattr(data_args, "use_webdataset"))
 
     trainer = LLaVATrainer(model=model, processing_class=tokenizer, args=training_args, **data_module)
+    if training_args.epoch_fit_infer:
+        from llava.train.epoch_fit_infer import EpochFitInferCallback
+
+        fit_data = training_args.epoch_fit_data_path or data_args.data_path
+        trainer.add_callback(
+            EpochFitInferCallback(
+                tokenizer=tokenizer,
+                data_path=fit_data,
+                num_samples=training_args.epoch_fit_num_samples,
+                gen_length=training_args.epoch_fit_gen_length,
+                steps=training_args.epoch_fit_steps,
+                conv_version=model_args.version,
+            )
+        )
+        rank0_print(
+            f"Epoch-end fit probe: n={training_args.epoch_fit_num_samples} "
+            f"gen_length={training_args.epoch_fit_gen_length} steps={training_args.epoch_fit_steps} "
+            f"data={fit_data}"
+        )
 
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         trainer.train(resume_from_checkpoint=True)

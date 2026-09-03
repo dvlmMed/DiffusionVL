@@ -46,6 +46,7 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 
 from llava.constants import IGNORE_INDEX
 from llava.model.llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
+from llava.model.model_family import inheritable_text_config_items
 from llava.utils import rank0_print
 
 logger = logging.get_logger(__name__)
@@ -55,6 +56,10 @@ class DiffusionVLQwenVLConfig(HFPretrainedConfig):
 
     model_type = "diffusionvl_qwenvl"
     is_composition = True
+    # See the note in DiffusionVLQwen3VLConfig: this config inherits
+    # text_config's rope_parameters, so it needs the matching ignore list or the
+    # generic "default" rope validator warns about Qwen2.5-VL's mrope_section.
+    ignore_keys_at_rope_validation = Qwen2_5_VLTextConfig.ignore_keys_at_rope_validation
 
     def __init__(
         self,
@@ -87,7 +92,7 @@ class DiffusionVLQwenVLConfig(HFPretrainedConfig):
             self.bd3lm_sampling_eps_min = 1e-3
             self.bd3lm_sampling_eps_max = 1.0
 
-        for key, value in self.text_config.to_dict().items():
+        for key, value in inheritable_text_config_items(self.text_config):
             setattr(self, key, value)
 
     def to_dict(self):
@@ -290,7 +295,8 @@ class DiffusionVLQwenVLTextModel(Qwen2_5_VLTextModelOriginal):
 class DiffusionVLQwenVLForCausalLM_Base(Qwen2_5_VLPreTrainedModel):
     """Base CausalLM model with BD3-LM diffusion logic."""
 
-    _tied_weights_keys = ["lm_head.weight"]
+    # transformers >= 5.x expects a dict (target -> source), not a list.
+    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config):
         super().__init__(config)
@@ -596,11 +602,17 @@ class DiffusionVLQwenVLForCausalLM_Base(Qwen2_5_VLPreTrainedModel):
             x_ids[:, block_start:block_end] = cur_block_ids
 
             if block_end > prompt_len:
-                gen_start_in_block = max(prompt_len, block_start)
-                gen_ids_check = x_ids[:, gen_start_in_block:block_end]
-                eos_token_id = 151645
-                if eos_token_id in gen_ids_check:
-                    break
+                eos_token_id = kwargs.get("eos_token_id", 151645)
+                if not isinstance(eos_token_id, (list, tuple)):
+                    eos_token_id = [eos_token_id]
+                eos_ids = [int(t) for t in eos_token_id if t is not None and int(t) >= 0]
+                if eos_ids:
+                    gen_ids = x_ids[:, prompt_len:block_end]
+                    finished = (gen_ids == eos_ids[0]).any(dim=-1)
+                    for eos_id in eos_ids[1:]:
+                        finished |= (gen_ids == eos_id).any(dim=-1)
+                    if bool(finished.all()):
+                        break
 
         return x_ids[:, prompt_len:prompt_len + gen_length]
 
@@ -777,8 +789,9 @@ class DiffusionVLQwenVLForCausalLM(DiffusionVLQwenVLForCausalLM_Base, LlavaMetaF
         #   - training-saved checkpoints (all weights in model.safetensors,
         #     already loaded by super().from_pretrained above)
         import types as _types
-        _torch_dtype = kwargs.get("torch_dtype", kwargs.get("dtype", None))
-        _compute_dtype = torch.bfloat16 if _torch_dtype in (torch.bfloat16, "bfloat16") else torch.float16
+        # Follow the language backbone instead of the requested dtype string, so
+        # an fp32 or "auto" load does not leave the visual stack in fp16.
+        _compute_dtype = next(model.parameters()).dtype
         model_args = _types.SimpleNamespace(
             vision_tower=pretrained_model_name_or_path,
             mm_vision_select_layer=getattr(model.config, "mm_vision_select_layer", -2),

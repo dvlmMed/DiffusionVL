@@ -28,6 +28,10 @@ DEFAULT_MIN_PIXELS = 384 * 384  # 147456
 DEFAULT_MAX_PIXELS = 512 * 512  # 262144
 
 class LlavaQwenVisionTower(nn.Module):
+    # Images reach this tower as pre-packed patch sequences plus an explicit
+    # (T, H, W) grid, not as [B, C, H, W] tensors.
+    packs_patches = True
+
     def __init__(self, vision_tower_path, args, delay_load=False):
         super().__init__()
         self.is_loaded = False

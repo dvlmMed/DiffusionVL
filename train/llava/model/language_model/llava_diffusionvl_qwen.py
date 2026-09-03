@@ -610,11 +610,17 @@ class DiffusionVLQwenForCausalLM(Qwen2ForCausalLM, LlavaMetaForCausalLM):
             x_ids[:, block_start:block_end] = cur_block_ids
             
             if block_end > prompt_len:
-                gen_start_in_block = max(prompt_len, block_start)
-                gen_ids_check = x_ids[:, gen_start_in_block:block_end]
-                eos_token_id = 151645  # <|im_end|>
-                if eos_token_id in gen_ids_check:
-                    break
+                eos_token_id = kwargs.get("eos_token_id", 151645)
+                if not isinstance(eos_token_id, (list, tuple)):
+                    eos_token_id = [eos_token_id]
+                eos_ids = [int(t) for t in eos_token_id if t is not None and int(t) >= 0]
+                if eos_ids:
+                    gen_ids = x_ids[:, prompt_len:block_end]
+                    finished = (gen_ids == eos_ids[0]).any(dim=-1)
+                    for eos_id in eos_ids[1:]:
+                        finished |= (gen_ids == eos_id).any(dim=-1)
+                    if bool(finished.all()):
+                        break
         
         return x_ids[:, prompt_len:prompt_len + gen_length]
     

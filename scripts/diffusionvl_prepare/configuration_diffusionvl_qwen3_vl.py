@@ -21,6 +21,22 @@ from typing import Optional
 
 from transformers.configuration_utils import PretrainedConfig
 
+# Qwen3-VL's rope keys, spelled out rather than imported from
+# transformers.models.qwen3_vl so this file stays loadable across transformers
+# versions. Mirrors Qwen3VLTextConfig.ignore_keys_at_rope_validation upstream.
+MROPE_ROPE_KEYS = {"mrope_section", "mrope_interleaved"}
+
+
+class MRoPETextConfig(PretrainedConfig):
+    """Plain text sub-config that tolerates Qwen3-VL's mrope rope keys.
+
+    The generic "default" rope validator does not know about mrope_section /
+    mrope_interleaved, so a bare PretrainedConfig warns that they are
+    unrecognized -- which reads as though 3D MRoPE were being dropped.
+    """
+
+    ignore_keys_at_rope_validation = MROPE_ROPE_KEYS
+
 
 class DiffusionVLQwen3VLConfig(PretrainedConfig):
     """Configuration for DiffusionVL-Qwen3VL (Qwen3-VL + DeepStack + BD3-LM).
@@ -33,6 +49,9 @@ class DiffusionVLQwen3VLConfig(PretrainedConfig):
     model_type = "diffusionvl_qwen3vl"
     is_composition = True
     keys_to_ignore_at_inference = ["past_key_values"]
+    # text_config's rope_parameters get flattened onto this config, so it must
+    # also honour the text config's validation contract (see MRoPETextConfig).
+    ignore_keys_at_rope_validation = MROPE_ROPE_KEYS
 
     def __init__(
         self,
@@ -71,7 +90,7 @@ class DiffusionVLQwen3VLConfig(PretrainedConfig):
         if isinstance(vision_config, dict):
             vision_config = PretrainedConfig.from_dict(vision_config)
         if isinstance(text_config, dict):
-            text_config = PretrainedConfig.from_dict(text_config)
+            text_config = MRoPETextConfig.from_dict(text_config)
         self.vision_config = vision_config
         self.text_config = text_config
 

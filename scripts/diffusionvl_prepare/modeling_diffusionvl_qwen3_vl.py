@@ -70,6 +70,107 @@ IMAGE_TOKEN_INDEX = -200
 DEFAULT_IMAGE_TOKEN = "<image>"
 
 
+def build_qwen3vl_mrope_position_ids(
+    attention_mask,
+    visual_spans,
+    visual_grids,
+    spatial_merge_size,
+):
+    """Build native Qwen3-VL 3D MRoPE IDs for an expanded multimodal sequence."""
+    if attention_mask is None or attention_mask.dim() != 2:
+        raise ValueError("Qwen3-VL MRoPE requires a 2D attention mask")
+    if spatial_merge_size <= 0:
+        raise ValueError(f"spatial_merge_size must be positive, got {spatial_merge_size}")
+
+    batch_size, padded_length = attention_mask.shape
+    position_ids = torch.zeros(
+        (3, batch_size, padded_length),
+        dtype=torch.long,
+        device=attention_mask.device,
+    )
+    for batch_idx in range(batch_size):
+        spans = visual_spans[batch_idx]
+        grids = visual_grids[batch_idx]
+        if len(spans) != len(grids):
+            raise ValueError(
+                f"Qwen3-VL visual span/grid mismatch for sample {batch_idx}: "
+                f"{len(spans)} spans vs {len(grids)} grids"
+            )
+
+        valid_mask = attention_mask[batch_idx].bool()
+        valid_length = int(valid_mask.sum().item())
+        sample_positions = []
+        cursor = 0
+        current_pos = 0
+        for (span_start, span_end), grid_thw in zip(spans, grids):
+            span_start = min(int(span_start), valid_length)
+            span_end = min(int(span_end), valid_length)
+            if span_start < cursor or span_end < span_start:
+                raise ValueError(
+                    f"Invalid Qwen3-VL visual span {(span_start, span_end)} "
+                    f"for sample {batch_idx}"
+                )
+
+            text_length = span_start - cursor
+            if text_length:
+                text_pos = torch.arange(
+                    current_pos,
+                    current_pos + text_length,
+                    dtype=torch.long,
+                    device=attention_mask.device,
+                )
+                sample_positions.append(text_pos.unsqueeze(0).expand(3, -1))
+                current_pos += text_length
+
+            visual_length = span_end - span_start
+            if visual_length:
+                grid = torch.as_tensor(grid_thw, device=attention_mask.device)
+                grid_t = int(grid[0].item())
+                grid_h = int(grid[1].item()) // spatial_merge_size
+                grid_w = int(grid[2].item()) // spatial_merge_size
+                expected_visual_length = grid_t * grid_h * grid_w
+                if visual_length > expected_visual_length:
+                    raise ValueError(
+                        f"Qwen3-VL visual span length {visual_length} exceeds grid-derived "
+                        f"length {expected_visual_length} for sample {batch_idx}"
+                    )
+
+                temporal = torch.arange(grid_t, device=attention_mask.device)
+                height = torch.arange(grid_h, device=attention_mask.device) + current_pos
+                width = torch.arange(grid_w, device=attention_mask.device) + current_pos
+                t_grid, h_grid, w_grid = torch.meshgrid(
+                    temporal, height, width, indexing="ij"
+                )
+                vision_pos = torch.stack([t_grid, h_grid, w_grid], dim=0).reshape(3, -1)
+                vision_pos[0] += current_pos
+                sample_positions.append(vision_pos[:, :visual_length])
+                current_pos += max(grid_h, grid_w)
+            cursor = span_end
+
+        trailing_text_length = valid_length - cursor
+        if trailing_text_length:
+            text_pos = torch.arange(
+                current_pos,
+                current_pos + trailing_text_length,
+                dtype=torch.long,
+                device=attention_mask.device,
+            )
+            sample_positions.append(text_pos.unsqueeze(0).expand(3, -1))
+
+        sample_position_ids = (
+            torch.cat(sample_positions, dim=1)
+            if sample_positions
+            else torch.empty((3, 0), dtype=torch.long, device=attention_mask.device)
+        )
+        if sample_position_ids.shape[1] != valid_length:
+            raise ValueError(
+                f"Qwen3-VL MRoPE length mismatch for sample {batch_idx}: "
+                f"built {sample_position_ids.shape[1]}, expected {valid_length}"
+            )
+        position_ids[:, batch_idx, valid_mask] = sample_position_ids
+    return position_ids
+
+
 def rank0_print(*args):
     """Print only on rank 0 (inlined from llava.utils)."""
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -505,6 +606,7 @@ def prepare_inputs_labels_for_multimodal(
     new_labels = []
     per_batch_visual_spans = []
     per_batch_deepstack = []
+    per_batch_visual_grids = []
     cur_image_idx = 0
     for batch_idx, cur_input_ids in enumerate(input_ids):
         num_images = (cur_input_ids == IMAGE_TOKEN_INDEX).sum()
@@ -519,6 +621,7 @@ def prepare_inputs_labels_for_multimodal(
             cur_image_idx += 1
             per_batch_visual_spans.append(visual_spans)
             per_batch_deepstack.append(batch_deepstack)
+            per_batch_visual_grids.append([])
             continue
 
         image_token_indices = [-1] + torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist() + [cur_input_ids.shape[0]]
@@ -533,6 +636,7 @@ def prepare_inputs_labels_for_multimodal(
         cur_input_embeds_no_im = torch.split(cur_input_embeds, split_sizes_text, dim=0)
         cur_new_input_embeds = []
         cur_new_labels = []
+        batch_visual_grids = []
 
         running_len = 0
         for i in range(num_images + 1):
@@ -547,6 +651,7 @@ def prepare_inputs_labels_for_multimodal(
                 if deepstack_per_image is not None:
                     img_ds = [deepstack_per_image[layer][cur_image_idx] for layer in range(len(deepstack_per_image))]
                     batch_deepstack.append(img_ds)
+                batch_visual_grids.append(image_grid_thw[cur_image_idx])
                 cur_image_idx += 1
                 cur_new_input_embeds.append(cur_image_features)
                 n_vis = cur_image_features.shape[0]
@@ -561,6 +666,7 @@ def prepare_inputs_labels_for_multimodal(
         new_labels.append(cur_new_labels)
         per_batch_visual_spans.append(visual_spans)
         per_batch_deepstack.append(batch_deepstack)
+        per_batch_visual_grids.append(batch_visual_grids)
 
     tokenizer_model_max_length = getattr(model_self.config, "tokenizer_model_max_length", None) or getattr(model_self.config, "model_max_length", None)
     new_input_embeds = [x[:tokenizer_model_max_length] for x in new_input_embeds]
@@ -616,10 +722,14 @@ def prepare_inputs_labels_for_multimodal(
         new_labels = None
     else:
         new_labels = new_labels_padded
-    if _attention_mask is None:
-        attention_mask = None
-    if _position_ids is None:
-        position_ids = None
+    if _attention_mask is not None:
+        attention_mask = attention_mask.to(dtype=_attention_mask.dtype)
+    position_ids = build_qwen3vl_mrope_position_ids(
+        attention_mask=attention_mask,
+        visual_spans=per_batch_visual_spans,
+        visual_grids=per_batch_visual_grids,
+        spatial_merge_size=int(spatial_merge_size),
+    )
 
     deepstack_visual_embeds = None
     if deepstack_layer_features is not None and any(f is not None for f in deepstack_layer_features):
@@ -769,7 +879,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         visual_pos_masks = None
         deepstack_visual_embeds = None
         if images is not None:
-            (_, _, _, _, inputs_embeds, _, visual_pos_masks, deepstack_visual_embeds) = prepare_inputs_labels_for_multimodal(
+            (_, position_ids, _, _, inputs_embeds, _, visual_pos_masks, deepstack_visual_embeds) = prepare_inputs_labels_for_multimodal(
                 self.model, inputs, position_ids, attention_mask, None, None,
                 images, modalities=modalities, image_grid_thws=image_grid_thws,
             )
@@ -781,6 +891,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
             inputs_embeds=inputs_embeds,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
+            position_ids=position_ids,
             gen_length=gen_length,
             steps=steps,
             temperature=temperature,
@@ -796,6 +907,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         temperature=0.0,
         visual_pos_masks=None,
         deepstack_visual_embeds=None,
+        position_ids=None,
         **kwargs,
     ):
         """BD3-LM block-diffusion generation with KV-cache and DeepStack injection."""
@@ -830,7 +942,44 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         if is_full_diffusion_ablation:
             block_diffusion_mask = block_diffusion_mask[:, :, :total_length, :total_length]
 
-        position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
+        if position_ids is None:
+            position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
+        else:
+            position_ids = position_ids.to(device=device, dtype=torch.long)
+            if position_ids.shape[-1] != prompt_len:
+                raise ValueError(
+                    f"Prompt position_ids length {position_ids.shape[-1]} "
+                    f"does not match prompt length {prompt_len}"
+                )
+            generation_length = total_length - prompt_len
+            if position_ids.ndim == 3:
+                if position_ids.shape[:2] != (3, batch_size):
+                    raise ValueError(
+                        "Qwen3-VL MRoPE position_ids must have shape "
+                        f"(3, {batch_size}, {prompt_len}), got {tuple(position_ids.shape)}"
+                    )
+                next_position = position_ids.amax(dim=(0, 2)) + 1
+                generated_positions = (
+                    next_position[:, None]
+                    + torch.arange(generation_length, device=device)[None, :]
+                )
+                generated_positions = generated_positions.unsqueeze(0).expand(3, -1, -1)
+                position_ids = torch.cat([position_ids, generated_positions], dim=-1)
+            elif position_ids.ndim == 2:
+                if position_ids.shape[0] != batch_size:
+                    raise ValueError(
+                        f"Expected position_ids batch {batch_size}, got {position_ids.shape[0]}"
+                    )
+                next_position = position_ids.amax(dim=1) + 1
+                generated_positions = (
+                    next_position[:, None]
+                    + torch.arange(generation_length, device=device)[None, :]
+                )
+                position_ids = torch.cat([position_ids, generated_positions], dim=-1)
+            else:
+                raise ValueError(
+                    f"Expected 2D or 3D position_ids, got {position_ids.ndim}D"
+                )
 
         prefill_blocks = prompt_len // block_size
         prefill_length = prefill_blocks * block_size
@@ -851,7 +1000,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         if prefill_length > 0:
             prefill_embeds = x_embeds[:, :prefill_length]
             prefill_mask = block_diffusion_mask[:, :, :prefill_length, :prefill_length]
-            prefill_pos_ids = position_ids[:, :prefill_length]
+            prefill_pos_ids = position_ids[..., :prefill_length]
             model_mask = {"full_attention": prefill_mask, "sliding_attention": prefill_mask}
 
             prefill_outputs = self.model(
@@ -887,6 +1036,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
                     vis_cursor += n_vis
 
         num_transfer_tokens = self._get_num_transfer_tokens(block_size, steps)
+        eos_token_ids = self._normalize_eos_token_ids(kwargs.get("eos_token_id", 151645))
 
         for block_idx in range(prefill_blocks, num_blocks):
             block_start = block_idx * block_size
@@ -896,7 +1046,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
             cur_block_ids = x_ids[:, block_start:block_end]
 
             cur_mask = block_diffusion_mask[:, :, block_start:block_end, :block_end]
-            cur_pos_ids = position_ids[:, block_start:block_end]
+            cur_pos_ids = position_ids[..., block_start:block_end]
             model_mask = {"full_attention": cur_mask, "sliding_attention": cur_mask}
 
             blk_vis_mask, blk_ds_embeds = block_deepstack.get(block_idx, (None, None))
@@ -967,12 +1117,16 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
             x_embeds[:, block_start:block_end] = cur_block_embeds
             x_ids[:, block_start:block_end] = cur_block_ids
 
-            if block_end > prompt_len:
-                gen_start_in_block = max(prompt_len, block_start)
-                gen_ids_check = x_ids[:, gen_start_in_block:block_end]
-                eos_token_id = kwargs.get("eos_token_id", 151645)
-                if eos_token_id in gen_ids_check:
-                    break
+            if (
+                eos_token_ids
+                and block_end > prompt_len
+                and bool(
+                    self._rows_finished_by_eos(
+                        x_ids[:, prompt_len:block_end], eos_token_ids
+                    ).all()
+                )
+            ):
+                break
 
         return x_ids[:, prompt_len:prompt_len + gen_length]
 
@@ -1017,6 +1171,35 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
             token_prob = torch.gather(probs_modified, -1, token)
 
         return token.view(*orig_shape), token_prob.view(*orig_shape)
+
+    @staticmethod
+    def _normalize_eos_token_ids(eos_token_id):
+        if eos_token_id is None:
+            return []
+        if isinstance(eos_token_id, (list, tuple, set)):
+            raw_ids = list(eos_token_id)
+        else:
+            raw_ids = [eos_token_id]
+        eos_ids = []
+        for token_id in raw_ids:
+            try:
+                value = int(token_id)
+            except (TypeError, ValueError):
+                continue
+            if value >= 0:
+                eos_ids.append(value)
+        return eos_ids
+
+    @staticmethod
+    def _rows_finished_by_eos(token_ids, eos_token_ids):
+        finished = torch.zeros(
+            token_ids.shape[0], dtype=torch.bool, device=token_ids.device
+        )
+        if not eos_token_ids or token_ids.numel() == 0:
+            return finished
+        for eos_id in eos_token_ids:
+            finished |= (token_ids == eos_id).any(dim=-1)
+        return finished
 
     @staticmethod
     def _get_num_transfer_tokens(block_length, steps):

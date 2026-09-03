@@ -536,6 +536,9 @@ class SigLipVisionModel(SigLipPreTrainedModel):
 
 
 class SigLipVisionTower(nn.Module):
+    # Consumes ordinary [B, C, H, W] image tensors.
+    packs_patches = False
+
     def __init__(self, vision_tower, vision_tower_cfg, delay_load=False):
         super().__init__()
 

@@ -64,7 +64,9 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 
 from llava.constants import IGNORE_INDEX
+from llava.model.checkpoint_layout import normalize_visual_config
 from llava.model.llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
+from llava.model.model_family import inheritable_text_config_items
 from llava.utils import rank0_print
 
 logger = logging.get_logger(__name__)
@@ -80,6 +82,12 @@ class DiffusionVLQwen3VLConfig(HFPretrainedConfig):
 
     model_type = "diffusionvl_qwen3vl"
     is_composition = True
+    # __init__ copies text_config's rope_parameters onto this config, so it must
+    # also honour the text config's validation contract: mrope_section and
+    # mrope_interleaved are Qwen3-VL specifics that the generic "default"
+    # rope validator does not know about. Without this the validator warns that
+    # they are unrecognized, which reads as though 3D MRoPE were being dropped.
+    ignore_keys_at_rope_validation = Qwen3VLTextConfig.ignore_keys_at_rope_validation
 
     def __init__(
         self,
@@ -112,7 +120,7 @@ class DiffusionVLQwen3VLConfig(HFPretrainedConfig):
             self.bd3lm_sampling_eps_min = 1e-3
             self.bd3lm_sampling_eps_max = 1.0
 
-        for key, value in self.text_config.to_dict().items():
+        for key, value in inheritable_text_config_items(self.text_config):
             setattr(self, key, value)
 
     def to_dict(self):
@@ -169,10 +177,16 @@ class DiffusionVLQwen3VLAttention(Qwen3VLTextAttention):
                     key_states, value_states, self.layer_idx, cache_kwargs
                 )
             else:
-                if self.layer_idx < len(past_key_values):
-                    past_key_states, past_value_states = past_key_values[self.layer_idx]
-                    key_states = torch.cat([past_key_states, key_states], dim=2)
-                    value_states = torch.cat([past_value_states, value_states], dim=2)
+                # transformers >= 5.x DynamicCache is not subscriptable;
+                # read via .layers[idx].keys/.values (same as self-contained infer).
+                _layers = getattr(past_key_values, "layers", None)
+                if _layers is not None and self.layer_idx < len(_layers):
+                    layer_cache = _layers[self.layer_idx]
+                    past_key_states = getattr(layer_cache, "keys", getattr(layer_cache, "key_cache", None))
+                    past_value_states = getattr(layer_cache, "values", getattr(layer_cache, "value_cache", None))
+                    if past_key_states is not None and past_key_states.numel() > 0:
+                        key_states = torch.cat([past_key_states, key_states], dim=2)
+                        value_states = torch.cat([past_value_states, value_states], dim=2)
 
         attention_interface: Callable = eager_attention_forward
         if self.config._attn_implementation != "eager":
@@ -361,7 +375,8 @@ class DiffusionVLQwen3VLTextModel(Qwen3VLTextModelOriginal):
 class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
     """Base CausalLM model with BD3-LM diffusion logic."""
 
-    _tied_weights_keys = ["lm_head.weight"]
+    # transformers >= 5.x expects a dict (target -> source), not a list.
+    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config):
         super().__init__(config)
@@ -491,6 +506,18 @@ class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
         if position_ids is None:
             pos_ids_part = torch.arange(seq_len, device=device)
             position_ids = torch.cat([pos_ids_part, pos_ids_part], dim=0)
+        else:
+            position_length = position_ids.shape[-1]
+            if position_length == seq_len:
+                # Packed BD3-LM uses [xt; x0]. Both halves represent the same
+                # multimodal sequence and must therefore share the same 3D
+                # MRoPE coordinates.
+                position_ids = torch.cat([position_ids, position_ids], dim=-1)
+            elif position_length != seq_len * 2:
+                raise ValueError(
+                    f"Expected position_ids length {seq_len} or {seq_len * 2}, "
+                    f"got {position_length}"
+                )
 
         # Thread DeepStack through the doubled (xt, x0) sequence. The visual
         # position mask and deepstack embeds apply to both halves identically.
@@ -551,6 +578,7 @@ class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
         temperature: float = 0.0,
         visual_pos_masks: Optional[torch.Tensor] = None,
         deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+        position_ids: Optional[torch.LongTensor] = None,
         **kwargs,
     ):
         """BD3-LM inference with KV-Cache and SDAR strategy.
@@ -592,7 +620,44 @@ class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
         if is_full_diffusion_ablation:
             block_diffusion_mask = block_diffusion_mask[:, :, :total_length, :total_length]
 
-        position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
+        if position_ids is None:
+            position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
+        else:
+            position_ids = position_ids.to(device=device, dtype=torch.long)
+            if position_ids.shape[-1] != prompt_len:
+                raise ValueError(
+                    f"Prompt position_ids length {position_ids.shape[-1]} "
+                    f"does not match prompt length {prompt_len}"
+                )
+            generation_length = total_length - prompt_len
+            if position_ids.ndim == 3:
+                if position_ids.shape[:2] != (3, batch_size):
+                    raise ValueError(
+                        "Qwen3-VL MRoPE position_ids must have shape "
+                        f"(3, {batch_size}, {prompt_len}), got {tuple(position_ids.shape)}"
+                    )
+                next_position = position_ids.amax(dim=(0, 2)) + 1
+                generated_positions = (
+                    next_position[:, None]
+                    + torch.arange(generation_length, device=device)[None, :]
+                )
+                generated_positions = generated_positions.unsqueeze(0).expand(3, -1, -1)
+                position_ids = torch.cat([position_ids, generated_positions], dim=-1)
+            elif position_ids.ndim == 2:
+                if position_ids.shape[0] != batch_size:
+                    raise ValueError(
+                        f"Expected position_ids batch {batch_size}, got {position_ids.shape[0]}"
+                    )
+                next_position = position_ids.amax(dim=1) + 1
+                generated_positions = (
+                    next_position[:, None]
+                    + torch.arange(generation_length, device=device)[None, :]
+                )
+                position_ids = torch.cat([position_ids, generated_positions], dim=-1)
+            else:
+                raise ValueError(
+                    f"Expected 2D or 3D position_ids, got {position_ids.ndim}D"
+                )
 
         prefill_blocks = prompt_len // block_size
         prefill_length = prefill_blocks * block_size
@@ -619,7 +684,7 @@ class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
         if prefill_length > 0:
             prefill_embeds = x_embeds[:, :prefill_length]
             prefill_mask = block_diffusion_mask[:, :, :prefill_length, :prefill_length]
-            prefill_pos_ids = position_ids[:, :prefill_length]
+            prefill_pos_ids = position_ids[..., :prefill_length]
             model_mask = {"full_attention": prefill_mask, "sliding_attention": prefill_mask}
 
             prefill_outputs = self.model(
@@ -675,7 +740,7 @@ class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
             cur_block_ids = x_ids[:, block_start:block_end]
 
             cur_mask = block_diffusion_mask[:, :, block_start:block_end, :block_end]
-            cur_pos_ids = position_ids[:, block_start:block_end]
+            cur_pos_ids = position_ids[..., block_start:block_end]
             model_mask = {"full_attention": cur_mask, "sliding_attention": cur_mask}
 
             # Per-block DeepStack (only set for blocks containing visual tokens).
@@ -748,11 +813,17 @@ class DiffusionVLQwen3VLForCausalLM_Base(Qwen3VLPreTrainedModel):
             x_ids[:, block_start:block_end] = cur_block_ids
 
             if block_end > prompt_len:
-                gen_start_in_block = max(prompt_len, block_start)
-                gen_ids_check = x_ids[:, gen_start_in_block:block_end]
-                eos_token_id = 151645
-                if eos_token_id in gen_ids_check:
-                    break
+                eos_token_id = kwargs.get("eos_token_id", 151645)
+                if not isinstance(eos_token_id, (list, tuple)):
+                    eos_token_id = [eos_token_id]
+                eos_ids = [int(t) for t in eos_token_id if t is not None and int(t) >= 0]
+                if eos_ids:
+                    gen_ids = x_ids[:, prompt_len:block_end]
+                    finished = (gen_ids == eos_ids[0]).any(dim=-1)
+                    for eos_id in eos_ids[1:]:
+                        finished |= (gen_ids == eos_id).any(dim=-1)
+                    if bool(finished.all()):
+                        break
 
         return x_ids[:, prompt_len:prompt_len + gen_length]
 
@@ -906,7 +977,7 @@ class DiffusionVLQwen3VLForCausalLM(DiffusionVLQwen3VLForCausalLM_Base, LlavaMet
         visual_pos_masks = None
         deepstack_visual_embeds = None
         if images is not None:
-            (_, _, _, _, inputs_embeds, _, visual_pos_masks, deepstack_visual_embeds) = self.prepare_inputs_labels_for_multimodal(
+            (_, position_ids, _, _, inputs_embeds, _, visual_pos_masks, deepstack_visual_embeds) = self.prepare_inputs_labels_for_multimodal(
                 inputs, position_ids, attention_mask, None, None,
                 images, modalities=modalities, image_sizes=image_sizes, image_grid_thws=image_grid_thws,
             )
@@ -918,6 +989,7 @@ class DiffusionVLQwen3VLForCausalLM(DiffusionVLQwen3VLForCausalLM_Base, LlavaMet
             inputs_embeds=inputs_embeds,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
+            position_ids=position_ids,
             **kwargs,
         )
 
@@ -925,12 +997,33 @@ class DiffusionVLQwen3VLForCausalLM(DiffusionVLQwen3VLForCausalLM_Base, LlavaMet
     def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
         print(f">>> Loading pre-converted DiffusionVL-Qwen3VL model from: {pretrained_model_name_or_path}")
 
+        # A merged checkpoint carries the visual submodules in its main state
+        # dict, so they must exist before the state dict is applied. Declaring
+        # them on the config makes LlavaMetaModel build them during __init__.
+        config = kwargs.pop("config", None)
+        try:
+            probe_config = config if config is not None else cls.config_class.from_pretrained(
+                pretrained_model_name_or_path
+            )
+            merged_visual = normalize_visual_config(
+                probe_config, pretrained_model_name_or_path, default_projector_type="qwen3_merger"
+            )
+        except Exception as exc:
+            print(f">>> WARNING: could not probe checkpoint layout ({exc}); assuming split layout.")
+            probe_config, merged_visual = config, False
+        # Only forward a config we were given or had to change, so split
+        # checkpoints keep loading exactly as before.
+        if probe_config is not None and (config is not None or merged_visual):
+            kwargs["config"] = probe_config
+
         model = super(DiffusionVLQwen3VLForCausalLM, cls).from_pretrained(
             pretrained_model_name_or_path, *model_args, **kwargs
         )
 
         vision_config_path = os.path.join(pretrained_model_name_or_path, "vision_config.json")
-        if os.path.exists(vision_config_path):
+        if merged_visual:
+            print(">>> Visual weights found in the main checkpoint; skipping sidecar files.")
+        elif os.path.exists(vision_config_path):
             print(">>> Loading pre-converted visual components from .safetensors files...")
             with open(vision_config_path, 'r') as f:
                 vision_config_dict = json.load(f)
@@ -956,8 +1049,9 @@ class DiffusionVLQwen3VLForCausalLM(DiffusionVLQwen3VLForCausalLM_Base, LlavaMet
         # vision_tower.safetensors). We synthesize the minimal model_args that
         # initialize_vision_modules expects.
         import types
-        _torch_dtype = kwargs.get("torch_dtype", kwargs.get("dtype", None))
-        _compute_dtype = torch.bfloat16 if _torch_dtype in (torch.bfloat16, "bfloat16") else torch.float16
+        # Follow the language backbone instead of the requested dtype string, so
+        # an fp32 or "auto" load does not leave the visual stack in fp16.
+        _compute_dtype = next(model.parameters()).dtype
         model_args = types.SimpleNamespace(
             vision_tower=pretrained_model_name_or_path,
             mm_vision_select_layer=getattr(model.config, "mm_vision_select_layer", -2),
@@ -968,7 +1062,9 @@ class DiffusionVLQwen3VLForCausalLM(DiffusionVLQwen3VLForCausalLM_Base, LlavaMet
             add_faster_video=getattr(model.config, "add_faster_video", False),
             vision_tower_pretrained=getattr(model.config, "vision_tower_pretrained", ""),
         )
-        model.get_model().initialize_vision_modules(model_args=model_args)
+        model.get_model().initialize_vision_modules(
+            model_args=model_args, load_vision_weights=not merged_visual
+        )
         # Cast vision modules to the model dtype / device.
         _vt = model.get_vision_tower()
         if _vt is not None:

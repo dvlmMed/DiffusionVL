@@ -9,78 +9,111 @@ same block without committing its cache state. Full-attention layers support
 store_kv=False (read cache without writing), but linear-attention layers
 (Gated DeltaNet) write unconditionally when cache_params is not None.
 
-These utilities snapshot/restore the linear layers' conv_states + recurrent_states
-and crop the full-attention layers' KV caches back to their pre-block lengths.
+These utilities snapshot/restore the linear layers' recurrent state (including
+the `has_previous_state` flag that selects the prefill vs. continuation branch
+inside the Gated DeltaNet kernel) and crop the full-attention layers' KV caches
+back to their pre-block lengths.
 """
 
 import torch
 
 
-def snapshot_linear_cache(cache):
-    """Snapshot conv_states + recurrent_states of all linear-attention layers.
+def _cache_layers(cache):
+    """Return the per-layer cache objects, tolerating attribute renames."""
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        layers = getattr(cache, "_layers", None)
+    return layers
 
-    conv_states and recurrent_states are dict[int, Tensor] (keyed by state_idx),
-    so we deep-copy each tensor inside the dict.
+
+def _clone_states(states):
+    """Clone a conv/recurrent state container into a plain dict[int, Tensor|None]."""
+    if isinstance(states, dict):
+        return {idx: (t.clone() if t is not None else None) for idx, t in states.items()}
+    if isinstance(states, torch.Tensor):
+        return {0: states.clone()}
+    return {0: None}
+
+
+def _copy_flags(flags):
+    return dict(flags) if isinstance(flags, dict) else flags
+
+
+def _restore_states(layer, attr, snap):
+    """Mirror `snap` back into `layer.<attr>`.
+
+    In-place copy_ is preferred so cudagraph static addresses survive, but the
+    kernel may have replaced a state with a differently shaped tensor (e.g. the
+    record_past path grows conv_states), so fall back to assignment.
+    """
+    states = getattr(layer, attr)
+    if isinstance(states, dict):
+        for idx, snap_t in snap.items():
+            cur = states.get(idx)
+            if snap_t is None:
+                states[idx] = None
+            elif cur is not None and cur.shape == snap_t.shape:
+                cur.copy_(snap_t)
+            else:
+                states[idx] = snap_t.clone()
+    elif isinstance(states, torch.Tensor):
+        snap_t = snap.get(0)
+        if snap_t is None:
+            setattr(layer, attr, None)
+        elif states.shape == snap_t.shape:
+            states.copy_(snap_t)
+        else:
+            setattr(layer, attr, snap_t.clone())
+
+
+def snapshot_linear_cache(cache):
+    """Snapshot the full recurrent state of all linear-attention layers.
+
+    Besides conv_states/recurrent_states this also captures the bookkeeping
+    flags (`is_*_initialized`, `has_previous_state`, `conv_kernel_size`), which
+    the Gated DeltaNet forward mutates and branches on. Missing any of them
+    makes a restored step read state left over from the previous denoising step.
     """
     from transformers.cache_utils import LinearAttentionCacheLayerMixin
     snapshot = {}
-    layers = getattr(cache, "layers", None)
+    layers = _cache_layers(cache)
     if layers is None:
         return snapshot
     for idx, layer in enumerate(layers):
-        if isinstance(layer, LinearAttentionCacheLayerMixin):
-            conv_snap = {}
-            if isinstance(layer.conv_states, dict):
-                for s_idx, t in layer.conv_states.items():
-                    conv_snap[s_idx] = t.clone() if t is not None else None
-            elif isinstance(layer.conv_states, torch.Tensor):
-                conv_snap[0] = layer.conv_states.clone()
-            else:
-                conv_snap[0] = None
-
-            recur_snap = {}
-            if isinstance(layer.recurrent_states, dict):
-                for s_idx, t in layer.recurrent_states.items():
-                    recur_snap[s_idx] = t.clone() if t is not None else None
-            elif isinstance(layer.recurrent_states, torch.Tensor):
-                recur_snap[0] = layer.recurrent_states.clone()
-            else:
-                recur_snap[0] = None
-
-            conv_init = dict(layer.is_conv_states_initialized) if isinstance(layer.is_conv_states_initialized, dict) else layer.is_conv_states_initialized
-            recur_init = dict(layer.is_recurrent_states_initialized) if isinstance(layer.is_recurrent_states_initialized, dict) else layer.is_recurrent_states_initialized
-
-            snapshot[idx] = (conv_snap, recur_snap, conv_init, recur_init)
+        if not isinstance(layer, LinearAttentionCacheLayerMixin):
+            continue
+        snapshot[idx] = {
+            "conv_states": _clone_states(layer.conv_states),
+            "recurrent_states": _clone_states(layer.recurrent_states),
+            "is_conv_states_initialized": _copy_flags(layer.is_conv_states_initialized),
+            "is_recurrent_states_initialized": _copy_flags(layer.is_recurrent_states_initialized),
+            "has_previous_state": _copy_flags(getattr(layer, "has_previous_state", None)),
+            "conv_kernel_size": _copy_flags(getattr(layer, "conv_kernel_size", None)),
+        }
     return snapshot
 
 
 def restore_linear_cache(cache, snapshot):
-    """Restore conv_states + recurrent_states from a snapshot (in-place copy_)."""
-    layers = getattr(cache, "layers", None)
+    """Restore linear-attention layers to a state captured by snapshot_linear_cache."""
+    layers = _cache_layers(cache)
     if layers is None:
         return
-    for idx, (conv_snap, recur_snap, conv_init, recur_init) in snapshot.items():
+    for idx, state in snapshot.items():
         layer = layers[idx]
-        if isinstance(layer.conv_states, dict):
-            for s_idx, t in conv_snap.items():
-                if t is not None and s_idx in layer.conv_states and layer.conv_states[s_idx] is not None:
-                    layer.conv_states[s_idx].copy_(t)
-        elif isinstance(layer.conv_states, torch.Tensor) and conv_snap.get(0) is not None:
-            layer.conv_states.copy_(conv_snap[0])
-        if isinstance(layer.recurrent_states, dict):
-            for s_idx, t in recur_snap.items():
-                if t is not None and s_idx in layer.recurrent_states and layer.recurrent_states[s_idx] is not None:
-                    layer.recurrent_states[s_idx].copy_(t)
-        elif isinstance(layer.recurrent_states, torch.Tensor) and recur_snap.get(0) is not None:
-            layer.recurrent_states.copy_(recur_snap[0])
-        layer.is_conv_states_initialized = conv_init
-        layer.is_recurrent_states_initialized = recur_init
+        _restore_states(layer, "conv_states", state["conv_states"])
+        _restore_states(layer, "recurrent_states", state["recurrent_states"])
+        layer.is_conv_states_initialized = _copy_flags(state["is_conv_states_initialized"])
+        layer.is_recurrent_states_initialized = _copy_flags(state["is_recurrent_states_initialized"])
+        if state["has_previous_state"] is not None:
+            layer.has_previous_state = _copy_flags(state["has_previous_state"])
+        if state["conv_kernel_size"] is not None:
+            layer.conv_kernel_size = _copy_flags(state["conv_kernel_size"])
 
 
 def snapshot_full_attn_cache_seq_len(cache):
     """Record the KV-cache sequence length of all full-attention layers."""
     lengths = {}
-    layers = getattr(cache, "layers", None)
+    layers = _cache_layers(cache)
     if layers is None:
         return lengths
     for idx, layer in enumerate(layers):
@@ -91,8 +124,13 @@ def snapshot_full_attn_cache_seq_len(cache):
 
 
 def crop_full_attn_cache(cache, lengths):
-    """Crop full-attention KV caches back to recorded lengths."""
-    layers = getattr(cache, "layers", None)
+    """Crop full-attention KV caches back to recorded lengths.
+
+    Slicing is done here rather than through `layer.crop`, whose `max_length`
+    argument treats non-positive values as "remove N tokens" (so target 0 would
+    be a no-op) and which raises on layers that mix linear and full attention.
+    """
+    layers = _cache_layers(cache)
     if layers is None:
         return
     for idx, target_len in lengths.items():
@@ -100,8 +138,10 @@ def crop_full_attn_cache(cache, lengths):
         cur_len = layer.get_seq_length() if hasattr(layer, "get_seq_length") else 0
         if cur_len <= target_len:
             continue
-        if hasattr(layer, "crop"):
-            layer.crop(target_len)
-        elif hasattr(layer, "keys") and layer.keys is not None:
-            layer.keys = layer.keys[:, :, :target_len, :]
-            layer.values = layer.values[:, :, :target_len, :]
+        keys = getattr(layer, "keys", None)
+        if keys is None:
+            continue
+        layer.keys = keys[..., :target_len, :]
+        layer.values = layer.values[..., :target_len, :]
+        if hasattr(layer, "cumulative_length"):
+            layer.cumulative_length = target_len
