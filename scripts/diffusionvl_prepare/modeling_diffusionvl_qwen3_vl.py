@@ -878,13 +878,20 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
 
         visual_pos_masks = None
         deepstack_visual_embeds = None
+        prompt_key_mask = None
         if images is not None:
-            (_, position_ids, _, _, inputs_embeds, _, visual_pos_masks, deepstack_visual_embeds) = prepare_inputs_labels_for_multimodal(
+            (_, position_ids, expanded_attention_mask, _, inputs_embeds, _, visual_pos_masks, deepstack_visual_embeds) = prepare_inputs_labels_for_multimodal(
                 self.model, inputs, position_ids, attention_mask, None, None,
                 images, modalities=modalities, image_grid_thws=image_grid_thws,
             )
+            # Per-row validity of the padded prompt positions (False at pads),
+            # in expanded (post vision-splice) coordinates. None when every
+            # position is valid, which keeps the legacy unpadded path identical.
+            prompt_key_mask = expanded_attention_mask
         else:
             inputs_embeds = self.get_input_embeddings()(inputs)
+            if attention_mask is not None:
+                prompt_key_mask = attention_mask.bool()
 
         kwargs.pop("input_ids", None)
         return self.generate_with_bd3lm(
@@ -892,6 +899,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
             position_ids=position_ids,
+            prompt_key_mask=prompt_key_mask,
             gen_length=gen_length,
             steps=steps,
             temperature=temperature,
@@ -908,6 +916,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         visual_pos_masks=None,
         deepstack_visual_embeds=None,
         position_ids=None,
+        prompt_key_mask=None,
         **kwargs,
     ):
         """BD3-LM block-diffusion generation with KV-cache and DeepStack injection."""
@@ -941,6 +950,35 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         block_diffusion_mask = torch.where(block_diffusion_mask == 0., torch.full_like(block_diffusion_mask, float('-inf')), 0.)
         if is_full_diffusion_ablation:
             block_diffusion_mask = block_diffusion_mask[:, :, :total_length, :total_length]
+
+        # Padded prompts: mask pad columns out of every attention mask so each
+        # valid row is conditioned exactly as it would be unpadded. All-ones
+        # (or absent) masks skip this entirely and keep the legacy math untouched.
+        key_bias = None
+        if prompt_key_mask is not None:
+            key_valid = prompt_key_mask.to(device=device, dtype=torch.bool)
+            if key_valid.shape != (batch_size, prompt_len):
+                raise ValueError(
+                    f"prompt_key_mask shape {tuple(key_valid.shape)} does not match "
+                    f"batch ({batch_size}, {prompt_len})"
+                )
+            if not bool(key_valid.all()):
+                valid_full = torch.cat(
+                    [
+                        key_valid,
+                        torch.ones(
+                            (batch_size, total_length - prompt_len),
+                            dtype=torch.bool,
+                            device=device,
+                        ),
+                    ],
+                    dim=1,
+                )
+                key_bias = torch.where(
+                    valid_full,
+                    torch.zeros((), dtype=inputs_embeds.dtype, device=device),
+                    torch.full((), float("-inf"), dtype=inputs_embeds.dtype, device=device),
+                )[:, None, None, :]
 
         if position_ids is None:
             position_ids = torch.arange(total_length, device=device).unsqueeze(0).expand(batch_size, -1)
@@ -1000,6 +1038,8 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         if prefill_length > 0:
             prefill_embeds = x_embeds[:, :prefill_length]
             prefill_mask = block_diffusion_mask[:, :, :prefill_length, :prefill_length]
+            if key_bias is not None:
+                prefill_mask = prefill_mask + key_bias[:, :, :, :prefill_length]
             prefill_pos_ids = position_ids[..., :prefill_length]
             model_mask = {"full_attention": prefill_mask, "sliding_attention": prefill_mask}
 
@@ -1046,6 +1086,8 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
             cur_block_ids = x_ids[:, block_start:block_end]
 
             cur_mask = block_diffusion_mask[:, :, block_start:block_end, :block_end]
+            if key_bias is not None:
+                cur_mask = cur_mask + key_bias[:, :, :, :block_end]
             cur_pos_ids = position_ids[..., block_start:block_end]
             model_mask = {"full_attention": cur_mask, "sliding_attention": cur_mask}
 

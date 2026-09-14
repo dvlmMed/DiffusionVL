@@ -63,7 +63,7 @@ echo "batch:      per_device=${PER_DEVICE_BS} accum=${GRAD_ACCUM} (global=$((GPU
 echo "sequence:   max_length=8192, gradient_checkpointing=${GRAD_CKPT}"
 
 # train.py auto-resumes from the last checkpoint-* in output_dir if present.
-LATEST_CKPT=$(ls -d "${RUN_DIR}"/checkpoint-* 2>/dev/null | sort -V | tail -1)
+LATEST_CKPT=$(ls -d "${RUN_DIR}"/checkpoint-* 2>/dev/null | sort -V | tail -1 || true)
 if [[ -n "${LATEST_CKPT}" ]]; then
   echo "resume:     ${LATEST_CKPT}"
 else
