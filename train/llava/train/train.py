@@ -471,6 +471,80 @@ def preprocess_qwen(sources, tokenizer: transformers.PreTrainedTokenizer, has_im
     )
 
 
+
+OPENPANGU_VISION_START_ID = 45986  # [unused18]
+OPENPANGU_VISION_END_ID = 46007  # [unused20]
+
+
+def preprocess_openpangu(
+    sources,
+    tokenizer: transformers.PreTrainedTokenizer,
+    has_image: bool = False,
+    max_len=2048,
+) -> Dict:
+    """openPangu-VL chat format (from its chat_template.json):
+
+        <s>[unused9]系统：[unused10][unused9]用户：...[unused10][unused9]助手：...[unused10]
+
+    The system prefix, user turns and the assistant role marker are masked;
+    assistant content plus the trailing [unused10] separator is supervised.
+
+    Each `<image>` placeholder becomes the native `[unused18][unused19][unused20]`
+    triplet (vision_start, image, vision_end) that the chat template emits at
+    inference. Only the centre token is replaced by IMAGE_TOKEN_INDEX (-200), so
+    the wrapper embeddings stay in the prompt and exactly one image slot is
+    spliced per image.
+    """
+    conv = conversation_lib.default_conversation
+    role_user_ids = tokenizer(conv.roles[0], add_special_tokens=False).input_ids
+    role_assistant_ids = tokenizer(conv.roles[1], add_special_tokens=False).input_ids
+    sep_ids = tokenizer(conv.sep, add_special_tokens=False).input_ids
+    system_ids = tokenizer(conv.system, add_special_tokens=False).input_ids
+
+    image_wrapper_ids = [OPENPANGU_VISION_START_ID, IMAGE_TOKEN_INDEX, OPENPANGU_VISION_END_ID]
+
+    def encode_with_images(text):
+        """Tokenize `text`, expanding every literal `<image>` into the wrapper."""
+        ids = []
+        for chunk_idx, chunk in enumerate(text.split(DEFAULT_IMAGE_TOKEN)):
+            if chunk_idx > 0:
+                ids += image_wrapper_ids
+            if chunk:
+                ids += tokenizer(chunk, add_special_tokens=False).input_ids
+        return ids
+
+    input_ids, targets = [], []
+    for source in sources:
+        if source[0]["from"] != "human":
+            source = source[1:]
+
+        input_id = list(system_ids)
+        target = [IGNORE_INDEX] * len(system_ids)
+
+        for conv_turn in source:
+            role = conv_turn.get("role", conv_turn["from"])
+            value = conv_turn.get("content", conv_turn["value"])
+            content_ids = encode_with_images(value)
+
+            if role in ("human", "user"):
+                input_id += role_user_ids + content_ids + sep_ids
+                target += [IGNORE_INDEX] * (len(role_user_ids) + len(content_ids) + len(sep_ids))
+            elif role in ("gpt", "assistant"):
+                input_id += role_assistant_ids + content_ids + sep_ids
+                target += [IGNORE_INDEX] * len(role_assistant_ids) + content_ids + sep_ids
+            else:
+                raise ValueError(f"Unknown role {role} in openpangu preprocessing")
+
+        assert len(input_id) == len(target), f"{len(input_id)} != {len(target)}"
+        input_ids.append(input_id)
+        targets.append(target)
+
+    return dict(
+        input_ids=torch.tensor(input_ids, dtype=torch.long),
+        labels=torch.tensor(targets, dtype=torch.long),
+    )
+
+
 def preprocess_llama3(
     sources,
     tokenizer: transformers.PreTrainedTokenizer,
@@ -680,6 +754,8 @@ def preprocess(sources: Sequence[str], tokenizer: transformers.PreTrainedTokeniz
         return preprocess_llada(sources, tokenizer, has_image=has_image)
     if version == "qwen":
         return preprocess_qwen(sources, tokenizer, has_image=has_image)
+    if version == "openpangu":
+        return preprocess_openpangu(sources, tokenizer, has_image=has_image)
 
     raise ValueError(f"Unknown conversation version: {version}")
 
@@ -1451,12 +1527,17 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
     elif model_args.vision_tower is not None:
         force_type = (model_args.force_model_type or "").lower()
         # Path may not contain "qwen" (e.g. global_step_*_diffusionvl); honor force_model_type.
-        if "qwen" in model_args.model_name_or_path.lower() or force_type in QWEN_FAMILIES:
+        if (
+            "qwen" in model_args.model_name_or_path.lower()
+            or force_type in QWEN_FAMILIES
+            or force_type == "diffusionvl_openpanguvl"
+        ):
 
             if model_args.force_model_type is not None:
                 rank0_print(f"Using force_model_type: {model_args.force_model_type}")
                 is_diffusionvl_qwenvl = model_args.force_model_type == "diffusionvl_qwenvl"
                 is_diffusionvl_qwen3vl = model_args.force_model_type == "diffusionvl_qwen3vl"
+                is_diffusionvl_openpanguvl = model_args.force_model_type == "diffusionvl_openpanguvl"
                 is_diffusionvl_qwen3_5 = model_args.force_model_type == "diffusionvl_qwen3_5"
                 is_diffusionvl_qwen = model_args.force_model_type == "diffusionvl_qwen"
                 is_llava_qwen = model_args.force_model_type == "llava_qwen"
@@ -1464,7 +1545,7 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
                 raise ValueError(
                     "force_model_type is required for Qwen-family multimodal models. "
                     "Options: diffusionvl_qwenvl, diffusionvl_qwen3vl, diffusionvl_qwen3_5, "
-                    "diffusionvl_qwen, llava_qwen"
+                    "diffusionvl_qwen, diffusionvl_openpanguvl, llava_qwen"
                 )
 
             if is_diffusionvl_qwen3_5:
@@ -1483,6 +1564,18 @@ def get_model(model_args, training_args, bnb_model_from_pretrained_args):
                 rank0_print("Loading DiffusionVL-Qwen3VL (Qwen3-VL + BD3-LM)")
                 from llava.model.language_model.llava_diffusionvl_qwen3vl import DiffusionVLQwen3VLForCausalLM
                 model = DiffusionVLQwen3VLForCausalLM.from_pretrained(
+                    model_args.model_name_or_path,
+                    cache_dir=training_args.cache_dir,
+                    attn_implementation=training_args.attn_implementation,
+                    torch_dtype=(torch.bfloat16 if training_args.bf16 else None),
+                    low_cpu_mem_usage=False,
+                    **customized_kwargs,
+                    **bnb_model_from_pretrained_args,
+                )
+            elif is_diffusionvl_openpanguvl:
+                rank0_print("Loading DiffusionVL-openPanguVL (openPangu-VL + BD3-LM)")
+                from llava.model.language_model.llava_diffusionvl_openpanguvl import DiffusionVLOpenPanguVLForCausalLM
+                model = DiffusionVLOpenPanguVLForCausalLM.from_pretrained(
                     model_args.model_name_or_path,
                     cache_dir=training_args.cache_dir,
                     attn_implementation=training_args.attn_implementation,
@@ -1667,6 +1760,15 @@ def train(attn_implementation=None):
         tokenizer = transformers.AutoTokenizer.from_pretrained(model_args.model_name_or_path, cache_dir=training_args.cache_dir, model_max_length=training_args.model_max_length, padding_side="left")
     elif "qwen" in model_args.model_name_or_path.lower() or force_type in QWEN_FAMILIES:
         tokenizer = transformers.AutoTokenizer.from_pretrained(model_args.model_name_or_path, cache_dir=training_args.cache_dir, model_max_length=training_args.model_max_length, padding_side="right")
+    elif force_type == "diffusionvl_openpanguvl" or "openpangu" in model_args.model_name_or_path.lower():
+        # openPangu ships a SentencePiece slow tokenizer via remote code.
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            model_args.model_name_or_path,
+            cache_dir=training_args.cache_dir,
+            model_max_length=training_args.model_max_length,
+            padding_side="right",
+            trust_remote_code=True,
+        )
     elif (
         "wizardlm-2" in model_args.model_name_or_path.lower()
         or "vicuna" in model_args.model_name_or_path.lower()
@@ -1697,7 +1799,10 @@ def train(attn_implementation=None):
     elif model_args.version == "v0.5":
         tokenizer.pad_token = tokenizer.unk_token
     else:
-        if tokenizer.unk_token is not None:
+        is_openpangu_tokenizer = model_args.version == "openpangu"
+        # openPangu keeps its native pad token (</s>, id 2): the model config and
+        # generation_config.json use 2, and id 0 (<unk>) is a real vocabulary token.
+        if tokenizer.unk_token is not None and not is_openpangu_tokenizer:
             tokenizer.pad_token = tokenizer.unk_token
         if model_args.version in conversation_lib.conv_templates:
             conversation_lib.default_conversation = conversation_lib.conv_templates[model_args.version]
@@ -1711,6 +1816,20 @@ def train(attn_implementation=None):
         vision_tower.to(dtype=torch.bfloat16 if training_args.bf16 else torch.float16, device=training_args.device)
 
         data_args.image_processor = vision_tower.image_processor
+
+        # The vision tower (and its patch packer) is built inside from_pretrained,
+        # before the CLI values are written to the config, and initialize_vision_modules
+        # then reuses it. Push --min_pixels/--max_pixels onto the existing packer so the
+        # resolution used in training matches what is saved to config.json for inference.
+        if model_args.version == "openpangu":
+            for _name in ("min_pixels", "max_pixels"):
+                _value = getattr(model_args, _name, None)
+                if _value is not None and hasattr(data_args.image_processor, _name):
+                    setattr(data_args.image_processor, _name, int(_value))
+            rank0_print(
+                f"openPangu image packer pixel limits: min_pixels={data_args.image_processor.min_pixels}, "
+                f"max_pixels={data_args.image_processor.max_pixels}"
+            )
         data_args.is_multimodal = True
 
         model.config.image_aspect_ratio = data_args.image_aspect_ratio

@@ -23,6 +23,7 @@ DiffusionVL 格式 checkpoint
 | `diffusionvl_qwenvl` | Qwen2.5-VL 内置视觉塔 + BD3-LM | `convert_qwen2.5vl_to_diffusionvl.py` |
 | `diffusionvl_qwen3vl` | Qwen3-VL 内置视觉塔 + DeepStack + BD3-LM | `convert_qwen3vl_to_diffusionvl.py` |
 | `diffusionvl_qwen3_5` | Qwen3.5 混合骨干(Gated DeltaNet + full attention)+ BD3-LM | `convert_qwen3_5_to_diffusionvl.py` |
+| `diffusionvl_openpanguvl` | OpenPangu-VL-7B(34 层、biased QKV、交错 MRoPE `[10,27,27]`、双分支 merger 视觉塔)+ BD3-LM | `convert_openpanguvl_to_diffusionvl.py` |
 | `diffusionvl_qwen` | 外挂 SigLIP2 + Qwen2.5 + BD3-LM | 无需转换(直接下载 Qwen2.5-7B-Instruct) |
 | `llava_llada_bd3lm` | 外挂 SigLIP2 + LLaDA-8B + BD3-LM | 无需转换 |
 | `llava_qwen` | SigLIP2 + Qwen2.5(AR 基线) | 无需转换 |
@@ -77,13 +78,34 @@ python scripts/diffusionvl_prepare/convert_qwen3_5_to_diffusionvl.py \
   - `model.safetensors.index.json` + `config.json`(含 `mm_*` 字段)
 - Qwen3.5 的 `mtp.*`(多 token 预测头)不迁移;Qwen3-VL 的 DeepStack、`pos_embed`、QK-norm 等新权重原样保留。
 
+### 1.2b OpenPangu-VL → DiffusionVL
+
+```bash
+python scripts/diffusionvl_prepare/convert_openpanguvl_to_diffusionvl.py \
+    --source_path /path/to/OpenPangu-VL-7B --dest_path /path/to/OpenPangu-VL-7B-AR2Diffusion
+```
+
+- 输出布局与 §1.2 相同:语言骨干 `model.*` / `lm_head.*`,视觉塔 `model.vision_tower.vision_tower.*`,投影 `model.mm_projector.merger.fc1.*`(SiLU + Linear(3584→4096, bias))。
+- OpenPangu 与 Qwen 的关键差异(训练 / 推理两侧都已处理):
+  - **图像格式**:原生为 `[unused18][unused19][unused20]` 三 token 包装,字面量 `<image>` 不是特殊 token。训练与推理统一把每张图展开成 `[45986, -200, 46007]`,并在 `-200` 处拼接视觉特征。
+  - **image processor**:`OpenPanguVLImageProcessor` 输出 0–255 的原始 patch(宽 588,temporal_patch_size=1,按 merge 单元排序)+ `image_grid_thw=[1,gh,gw]`;归一化在模型侧做。基座里附带的 `preprocessor_config.json` 是 Qwen2VL 配方,**不能**直接沿用。
+  - **token id**:image 46005、video 144208、mask 46014(`[unused21]`)、EOS 45892(`[unused10]`)、pad 2(`</s>`)。tokenizer 须保持 `add_bos_token=False` / `add_eos_token=False`,chat template 已自带 `<s>`。
+  - **无 DeepStack / QK-norm / 滑窗**;q/k/v/o 带 bias;MRoPE 的 cos/sin 由 `OpenPanguVLRotaryEmbedding` 预先交错好,可直接用常规 `apply_rotary_pos_emb`。
+
 ### 1.3 训练产物的后处理(转换出来的"反向"工具)
 
 | 脚本 | 用途 |
 | :--- | :--- |
-| `add_self_contained_to_ckpt.py --ckpt_path ... --variant qwen3vl\|qwen3_5` | 给训练 checkpoint 打包成**自包含可推理**目录:拷入三个 `*_diffusionvl_qwen3_vl.py`(configuration/modeling/processing),写 `auto_map`,从基座补 `preprocessor_config.json` 等缺失文件,并把 `mm_vision_tower` 指回 checkpoint 自身 |
+| `add_self_contained_to_ckpt.py --ckpt_path ... --variant qwen3vl\|qwen3_5\|openpangu_vl` | 给训练 checkpoint 打包成**自包含可推理**目录:拷入三个 `*_diffusionvl_*.py`(configuration/modeling/processing),写 `auto_map`,从基座补 `preprocessor_config.json` 等缺失文件,并把 `mm_vision_tower` 指回 checkpoint 自身。省略 `--variant` 时按 `config.json` 的 `model_type` 自动识别 |
 | `convert_diffusionvl_to_hf_release.py --src_checkpoint_dir ... --dest_dir ... --remote_code_source ...` | 打包 HF 发布版:重新分片、去重 tie 的 `lm_head`、重写 config、拷 tokenizer/processor、捆绑 trust_remote_code 文件(Qwen2.5-VL 版) |
 | `merge_split_ckpt_for_hf.py --ckpt_path ...` | 把旧版分离布局(4 个 safetensors)迁移到合并分片布局,仅需对旧 checkpoint 使用一次 |
+
+**OpenPangu-VL 打包的额外行为**(`--variant openpangu_vl`):
+
+- OpenPangu 没有 transformers 原生实现,所以除三个自包含文件外,还会把 `train/llava/model/openpangu_remote/` 下的 `configuration_openpangu_vl.py`、`modeling_openpangu_embedded.py`、`modeling_openpangu_vl.py`、`imageprocessor_openpangu_vl.py` **平铺**拷进 checkpoint 根目录(transformers 的动态模块加载器按 checkpoint 根目录解析同级相对 import,嵌套成子包会加载失败)。可用 `--vendor_dir` 指定其他来源。
+- 修复旧训练产物的 config:`image_token_id` / `video_token_id` 为 null、`pad_token_id` 为 0 的,改成 46005 / 144208 / 2;`eos_token_id` 缺失时补 45892;`tie_word_embeddings=false`。
+- 修复 tokenizer_config:`pad_token` 改回 `</s>`(旧通用流程会把它换成 `<unk>`),并固定 `add_bos_token=False` / `add_eos_token=False`。
+- **重新生成** `preprocessor_config.json`(`OpenPanguVLImageProcessor` + `auto_map`),像素上限取自 `config.json` 的 `min_pixels` / `max_pixels`;**不会**从基座拷 Qwen2VL 版本。
 
 ---
 
@@ -112,6 +134,8 @@ cd train
 bash scripts/diffusionvl_qwenvl_finetune.sh      <num_node> <gpu_num> <run_name> [block_size]
 bash scripts/diffusionvl_qwen3vl_finetune.sh     <num_node> <gpu_num> <run_name> [block_size]
 bash scripts/diffusionvl_qwen3_5_finetune.sh     <num_node> <gpu_num> <run_name> [block_size]
+# OpenPangu-VL:脚本内路径指向 OpenPangu-VL-7B-AR2Diffusion,GPU_NUM 默认 4
+bash scripts/diffusionvl_openpanguvl_finetune_dvlm_distill_20k.sh <num_node> <gpu_num> <run_name> [block_size] [epochs]
 # 例:单机 8 卡,block size 8
 bash scripts/diffusionvl_qwen3vl_finetune.sh 1 8 my_run 8
 ```
@@ -140,7 +164,8 @@ bash scripts/llava_qwen_finetune.sh            1 8 my_run   # AR 基线
 | `--bd3lm_block_aligned_eos` | EOS 与块边界对齐 |
 | `--mm_tunable_parts` | 可训练部分,默认 `mm_vision_tower,mm_mlp_adapter,mm_language_model` |
 | `--mm_vision_tower_lr` | 视觉塔独立学习率(脚本中 2e-6,LLM 为 1e-5) |
-| `--mm_projector_type` | `qwen_merger` / `qwen3_merger` / `qwen3_5_merger`,与模型族对应 |
+| `--mm_projector_type` | `qwen_merger` / `qwen3_merger` / `qwen3_5_merger` / `openpangu_merger`,与模型族对应 |
+| `--min_pixels` / `--max_pixels` | 图像像素范围。OpenPangu 下会同步写到训练用的 patch packer(之前只写进 config 而 packer 仍用默认值),并保存到 `config.json` 供推理沿用;不传 `--min_pixels` 时用默认 147456 |
 | `--deepspeed` | 脚本默认 `scripts/zero3.json`(另有 zero2/offload 变体) |
 
 参考配置:4 节点 × 8 卡,全局 batch 256(`per_device_train_batch_size=1` × `grad_accum=8`),lr 1e-5,cosine,1 epoch,bf16,`model_max_length=8192`。
@@ -190,7 +215,9 @@ python infer_self_contained_batch.py --jsonl data.jsonl --image_root ... --outpu
 python infer_self_contained_parallel.py ...
 ```
 
-三者都会把 Qwen 的 `<|vision_start|><|image_pad|><|vision_end|>` 占位符替换为 LLaVA 风格的 `<image>`(`IMAGE_TOKEN_INDEX=-200`)。
+三者都会把 chat template 渲染出的图像占位符(Qwen 的 `<|vision_start|><|image_pad|><|vision_end|>`,OpenPangu 的 `[unused18][unused19][unused20]`)替换为 LLaVA 风格的 `<image>`(`IMAGE_TOKEN_INDEX=-200`)。OpenPangu 的 processor 另外直接接受这两种写法,并把每个占位符展开成 `[45986, -200, 46007]`;占位符数量与图片数不一致时会直接报错而不是悄悄丢图。
+
+批推理的 padding 说明:BD3-LM 整批共享一个 prompt 长度,processor 总是右 padding。OpenPangu 版 `generate()` 会用展开后的 attention mask 屏蔽 pad 列,pad 位置的内容不会影响输出;但扩散块的边界是按整批共享的(padding 后的)prompt 长度对齐的,所以**同批里较短的样本与单独推理的去噪块划分不同,输出不保证逐 token 一致**。只有融合后长度相同的样本才与单独推理等价,`infer_self_contained_parallel.py` 正是按融合长度分桶后再打包(长度相同则无 pad)。需要与单条推理完全一致时用 `--batch_size 1`,或保证同批长度相同。
 
 ### 3.4 常用生成参数
 
@@ -251,6 +278,7 @@ CUDA_VISIBLE_DEVICES=$gpu accelerate launch --num_processes=1 -m lmms_eval \
 | 加载模型时报视觉权重 UNEXPECTED / 用了基座的视觉权重 | checkpoint 缺 `mm_*` 字段或处于旧分离布局;用 `merge_split_ckpt_for_hf.py` 迁移,或重新用新版转换脚本 |
 | 训练 checkpoint 无法 `AutoProcessor` 加载 | Trainer 不保存 `preprocessor_config.json`;执行 `add_self_contained_to_ckpt.py` 或从原始 checkpoint 拷贝 |
 | safetensors 报 shared tensor 错误 | tie 的 `lm_head.weight` 未跳过;转换脚本已处理,自写工具需注意 |
-| 多卡推理报 device 不一致 | 视觉塔在 `from_pretrained` 内固定单设备;用单卡加载 |
+| 多卡推理报 device 不一致 | 视觉塔在 `from_pretrained` 内固定单设备;用单卡加载。OpenPangu 自包含版 `generate_with_bd3lm` 已把采样结果搬回块状态所在设备,但 `device_map="auto"` 的多卡切分未在 GPU 上验证,推荐单卡 |
+| OpenPangu 推理输出全是重复 token / 与训练侧不一致 | 先确认是用 `add_self_contained_to_ckpt.py` 重新打包过的 checkpoint(旧产物 config 的 image/video id 为 null、`pad_token` 为 `<unk>`、preprocessor 是 Qwen2VL 配方) |
 | Qwen2.5-VL 与 Qwen3-VL 的 processor 混用 | patch_size / processor_class 不同,必须同代配对 |
 | NPU 上 ZeRO-3 初始化断言失败 | DeepSpeed < 0.16,升级 |

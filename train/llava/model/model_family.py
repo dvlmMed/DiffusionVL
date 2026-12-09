@@ -29,11 +29,13 @@ DIFFUSIONVL_QWEN3_5 = "diffusionvl_qwen3_5"
 DIFFUSIONVL_QWEN3VL = "diffusionvl_qwen3vl"
 DIFFUSIONVL_QWENVL = "diffusionvl_qwenvl"
 DIFFUSIONVL_QWEN = "diffusionvl_qwen"
+DIFFUSIONVL_OPENPANGUVL = "diffusionvl_openpanguvl"
 LLAVA_QWEN = "llava_qwen"
 LLAVA_LLADA = "llava_llada"
 LLAVA_LLADA_BD3LM = "llava_llada_bd3lm"
 
 KNOWN_FAMILIES = frozenset({
+    DIFFUSIONVL_OPENPANGUVL,
     DIFFUSIONVL_QWEN3_5,
     DIFFUSIONVL_QWEN3VL,
     DIFFUSIONVL_QWENVL,
@@ -62,6 +64,7 @@ _UPSTREAM_ALIASES = {
     "qwen2_5_vl": DIFFUSIONVL_QWENVL,
     "qwen2_vl": DIFFUSIONVL_QWENVL,
     "llada_qwen": DIFFUSIONVL_QWENVL,
+    "openpangu_vl": DIFFUSIONVL_OPENPANGUVL,
 }
 
 # Fields a composed config must not inherit from its text_config. Both name the

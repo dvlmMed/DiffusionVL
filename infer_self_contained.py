@@ -1,14 +1,12 @@
 """
-Inference script for DiffusionVL-Qwen3VL using self-contained checkpoint files.
+Inference script for DiffusionVL (Qwen3-VL / Qwen3.5 / openPangu-VL) using
+self-contained checkpoint files.
 
 This uses the STANDARD HF API (AutoModelForCausalLM + AutoProcessor with
-trust_remote_code=True), which works once the checkpoint directory contains:
-  - configuration_diffusionvl_qwen3_vl.py
-  - modeling_diffusionvl_qwen3_vl.py
-  - processing_diffusionvl_qwen3_vl.py
-  - config.json (with auto_map)
-  - preprocessor_config.json
-  - tokenizer files
+trust_remote_code=True), which works once the checkpoint directory contains the
+variant's self-contained .py files (e.g. configuration_/modeling_/processing_
+diffusionvl_*.py, plus the vendored openPangu runtime for openPangu-VL),
+config.json (with auto_map), preprocessor_config.json and the tokenizer files.
 
 Prepare the checkpoint first with:
     python scripts/diffusionvl_prepare/add_self_contained_to_ckpt.py --ckpt_path /path/to/checkpoint
@@ -22,12 +20,21 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 
 
 QWEN_IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+# openPangu-VL's chat template renders an image as [unused18][unused19][unused20].
+OPENPANGU_IMAGE_PLACEHOLDER = "[unused18][unused19][unused20]"
 LLAVA_IMAGE_PLACEHOLDER = "<image>"
 IMAGE_TOKEN_INDEX = -200
 
 
+def normalize_image_placeholder(text):
+    """Rewrite the chat template's native image marker to the literal `<image>`."""
+    return text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER).replace(
+        OPENPANGU_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER
+    )
+
+
 def main():
-    parser = argparse.ArgumentParser(description="DiffusionVL-Qwen3VL inference (self-contained)")
+    parser = argparse.ArgumentParser(description="DiffusionVL (Qwen3-VL / Qwen3.5 / openPangu-VL) inference (self-contained)")
     parser.add_argument("--model_path", type=str, required=True,
                         help="Path to the checkpoint with self-contained .py files.")
     parser.add_argument("--image_path", type=str, required=True, help="Path to the input image.")
@@ -56,7 +63,7 @@ def main():
         {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": args.question}]},
     ]
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    text = text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER)
+    text = normalize_image_placeholder(text)
     if text.count(LLAVA_IMAGE_PLACEHOLDER) != 1:
         raise ValueError("Expected exactly one <image> placeholder in the inference prompt")
 

@@ -79,6 +79,8 @@ def load_pretrained_model(
         tokenizer, model = _load_diffusionvl_qwen3_5(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
     elif model_type == "diffusionvl_qwen3vl":
         tokenizer, model = _load_diffusionvl_qwen3vl(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
+    elif model_type == "diffusionvl_openpanguvl":
+        tokenizer, model = _load_diffusionvl_openpanguvl(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
     elif model_type == "diffusionvl_qwenvl":
         tokenizer, model = _load_diffusionvl_qwenvl(model_path, attn_implementation, customized_config, overwrite_config, kwargs)
     elif model_type == "diffusionvl_qwen":
@@ -160,6 +162,8 @@ def _detect_model_type(model_path, model_name, force_model_type):
     model_name_lower = model_name.lower()
     if "diffusionvl" in model_name_lower and ("qwen3_5" in model_name_lower or "qwen3.5" in model_name_lower):
         return "diffusionvl_qwen3_5"
+    elif "diffusionvl" in model_name_lower and "openpangu" in model_name_lower:
+        return "diffusionvl_openpanguvl"
     elif "diffusionvl" in model_name_lower and "qwen3vl" in model_name_lower:
         return "diffusionvl_qwen3vl"
     elif "diffusionvl" in model_name_lower and "qwenvl" in model_name_lower:
@@ -221,6 +225,34 @@ def _load_diffusionvl_qwen3vl(model_path, attn_implementation, customized_config
             setattr(llava_cfg, k, v)
 
     model = DiffusionVLQwen3VLForCausalLM.from_pretrained(
+        model_path,
+        low_cpu_mem_usage=True,
+        attn_implementation=attn_implementation,
+        config=llava_cfg,
+        **kwargs
+    )
+    return tokenizer, model
+
+
+def _load_diffusionvl_openpanguvl(model_path, attn_implementation, customized_config, overwrite_config, kwargs):
+    """Load DiffusionVL-openPanguVL model (openPangu-VL + BD3-LM)."""
+    from llava.model.language_model.llava_diffusionvl_openpanguvl import DiffusionVLOpenPanguVLConfig, DiffusionVLOpenPanguVLForCausalLM
+
+    rank0_print(f"Loading DiffusionVL-openPanguVL (openPangu-VL + BD3-LM) from: {model_path}")
+    # openPangu ships a SentencePiece slow tokenizer via remote code.
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+
+    if customized_config is None:
+        llava_cfg = DiffusionVLOpenPanguVLConfig.from_pretrained(model_path)
+    else:
+        llava_cfg = customized_config
+
+    if overwrite_config is not None:
+        rank0_print(f"Overwriting config with {overwrite_config}")
+        for k, v in overwrite_config.items():
+            setattr(llava_cfg, k, v)
+
+    model = DiffusionVLOpenPanguVLForCausalLM.from_pretrained(
         model_path,
         low_cpu_mem_usage=True,
         attn_implementation=attn_implementation,

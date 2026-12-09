@@ -23,7 +23,7 @@ import torch.nn as nn
 from .multimodal_encoder.builder import build_vision_tower
 from .multimodal_resampler.builder import build_vision_resampler
 from .multimodal_projector.builder import build_vision_projector
-from .model_family import DIFFUSIONVL_QWEN3_5, DIFFUSIONVL_QWEN3VL, resolve_family
+from .model_family import DIFFUSIONVL_QWEN3_5, DIFFUSIONVL_QWEN3VL, resolve_family, DIFFUSIONVL_OPENPANGUVL
 
 from llava.constants import IGNORE_INDEX, IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
 
@@ -568,7 +568,11 @@ class LlavaMetaForCausalLM(ABC):
         # both need the language-side MRoPE IDs built here rather than the flat
         # arange the generic LLaVA path would leave behind. They differ only in
         # how many axes the text model expects (3 vs. text + 3).
-        needs_mrope = is_qwen3_5 or family == DIFFUSIONVL_QWEN3VL
+        needs_mrope = (
+            is_qwen3_5
+            or family == DIFFUSIONVL_QWEN3VL
+            or family == DIFFUSIONVL_OPENPANGUVL
+        )
         if isinstance(projector_out, tuple):
             ordered_image_features, deepstack_image_embeds = projector_out
         else:
@@ -793,19 +797,22 @@ class LlavaMetaForCausalLM(ABC):
                 cur_new_labels.append(cur_labels_noim[i])
                 running_len += cur_input_embeds_no_im[i].shape[0]
                 if i < num_images:
-                    try:
-                        cur_image_features = image_features[cur_image_idx]
-                    except IndexError:
-                        cur_image_features = image_features[cur_image_idx - 1]
+                    # 兜底: the tokenized text can promise more <image> placeholders
+                    # than there are real images (e.g. a literal "<image>" inside an
+                    # answer gets tokenized as the special token). Clamp to the last
+                    # available image so features / grids / deepstack all stay in
+                    # range instead of raising IndexError mid-batch.
+                    img_idx = min(cur_image_idx, len(image_features) - 1)
+                    cur_image_features = image_features[img_idx]
                     # Collect this image's DeepStack features (one tensor per layer).
                     if deepstack_per_image is not None:
                         img_ds = [
-                            deepstack_per_image[layer][cur_image_idx]
+                            deepstack_per_image[layer][img_idx]
                             for layer in range(len(deepstack_per_image))
                         ]
                         batch_deepstack.append(img_ds)
                     if needs_mrope:
-                        batch_visual_grids.append(image_grid_thw[cur_image_idx])
+                        batch_visual_grids.append(image_grid_thw[img_idx])
                     cur_image_idx += 1
                     cur_new_input_embeds.append(cur_image_features)
                     n_vis = cur_image_features.shape[0]

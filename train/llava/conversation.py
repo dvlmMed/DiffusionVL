@@ -12,6 +12,7 @@ class SeparatorStyle(Enum):
     PLAIN = auto()
     CHATML = auto()
     LLAMA_3 = auto()
+    OPENPANGU = auto()
 
 
 @dataclasses.dataclass
@@ -55,6 +56,23 @@ class Conversation:
                     ret += role + "\n" + message + self.sep + "\n"
                 else:
                     ret += role + "\n"
+            return ret
+
+        elif self.sep_style == SeparatorStyle.OPENPANGU:
+            # openPangu-VL chat format (from its chat_template.json):
+            #   <s>[unused9]系统：[unused10][unused9]用户：...[unused10][unused9]助手：...[unused10]
+            # No newline after the role marker or the separator; the literal
+            # <s> BOS is part of the rendered string (the tokenizer does not
+            # prepend one automatically).
+            ret = self.system
+            for role, message in messages:
+                if message:
+                    if type(message) is tuple:
+                        message, images, _ = message
+                        message = "<image>" * len(images) + message
+                    ret += role + message + self.sep
+                else:
+                    ret += role
             return ret
 
         elif self.sep_style == SeparatorStyle.LLAMA_3:
@@ -212,6 +230,16 @@ You are Qwen, created by Alibaba Cloud. You are a helpful assistant.""",
     sep="<|im_end|>",
 )
 
+conv_openpangu = Conversation(
+    system="<s>[unused9]系统：[unused10]",
+    roles=("[unused9]用户：", "[unused9]助手："),
+    version="openpangu",
+    messages=[],
+    offset=0,
+    sep_style=SeparatorStyle.OPENPANGU,
+    sep="[unused10]",
+)
+
 # LLaDA conversation templates (LLAMA_3 format)
 conv_llada_plain = Conversation(
     system="",
@@ -255,6 +283,7 @@ conv_templates = {
     "qwen_1_5": conv_qwen,
     "qwen_2": conv_qwen,
     "qwen_2_5": conv_qwen_2_5,
+    "openpangu": conv_openpangu,
 }
 
 

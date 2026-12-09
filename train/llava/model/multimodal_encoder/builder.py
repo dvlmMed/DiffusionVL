@@ -14,7 +14,11 @@ from llava.model.model_family import (
 from llava.utils import rank0_print
 
 
+from .openpangu_vision_tower import LlavaOpenPanguVisionTower
+from ..model_family import DIFFUSIONVL_OPENPANGUVL
+
 TOWER_BY_FAMILY = {
+    DIFFUSIONVL_OPENPANGUVL: LlavaOpenPanguVisionTower,
     DIFFUSIONVL_QWEN3_5: LlavaQwen3_5VisionTower,
     DIFFUSIONVL_QWEN3VL: LlavaQwen3VisionTower,
     DIFFUSIONVL_QWENVL: LlavaQwenVisionTower,

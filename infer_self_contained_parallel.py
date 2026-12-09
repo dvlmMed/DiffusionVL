@@ -1,4 +1,4 @@
-"""GPU-batched self-contained inference for DiffusionVL-Qwen3VL.
+"""GPU-batched self-contained inference for DiffusionVL (Qwen3-VL / Qwen3.5 / openPangu-VL).
 
 Unlike infer_self_contained_batch.py (one generate per sample), this script
 packs several samples into a single BD3-LM generate() call.
@@ -6,13 +6,15 @@ packs several samples into a single BD3-LM generate() call.
 BD3-LM uses one shared prompt_len for the whole tensor, so samples are first
 grouped by fused prompt length (text tokens with <image> expanded to vision
 tokens). Only equal-length items share a batch. Generation stops when every
-row has emitted EOS; each row is also clipped at <|im_end|> after decoding.
+row has emitted EOS; each row is also clipped at its EOS token (<|im_end|> for Qwen,
+[unused10] for openPangu) after decoding.
 """
 
 import argparse
 import json
 import os
 import re
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -25,6 +27,8 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 
 BOXED_RE = re.compile(r"\\boxed\{([A-Za-z0-9]+)\}")
 QWEN_IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+# openPangu-VL's chat template renders an image as [unused18][unused19][unused20].
+OPENPANGU_IMAGE_PLACEHOLDER = "[unused18][unused19][unused20]"
 LLAVA_IMAGE_PLACEHOLDER = "<image>"
 IMAGE_TOKEN_INDEX = -200
 DEFAULT_EOS_TOKEN_ID = 151645
@@ -47,7 +51,9 @@ def pick_samples(rows, n: int):
 
 
 def normalize_image_placeholder(text: str) -> str:
-    return text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER)
+    return text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER).replace(
+        OPENPANGU_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER
+    )
 
 
 def tokenizer_image_token(prompt, tokenizer, image_token_index=IMAGE_TOKEN_INDEX):
@@ -88,7 +94,12 @@ def build_prompt(processor, question: str) -> str:
 
 def fused_prompt_length(processor, text: str, image: Image.Image, spatial_merge_size: int) -> int:
     """Length of the multimodal prompt after replacing <image> with vision tokens."""
-    token_ids = tokenizer_image_token(text, processor.tokenizer)
+    # Tokenize exactly like the loaded processor does: it knows its own image
+    # wrapper (e.g. openPangu's [vision_start, -200, vision_end]), so the length
+    # used for bucketing equals the length the processor really produces.
+    processor_module = sys.modules.get(type(processor).__module__)
+    processor_tokenize = getattr(processor_module, "tokenizer_image_token", None) or tokenizer_image_token
+    token_ids = processor_tokenize(text, processor.tokenizer)
     image_out = processor.image_processor(images=[image], return_tensors="pt")
     n_vis = int(image_out["image_grid_thw"][0].prod().item() // (spatial_merge_size ** 2))
     n_image_tokens = token_ids.count(IMAGE_TOKEN_INDEX)
@@ -152,7 +163,7 @@ def iter_equal_length_batches(items, batch_size: int):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="DiffusionVL-Qwen3VL batched (parallel) self-contained inference."
+        description="DiffusionVL batched (parallel) self-contained inference."
     )
     parser.add_argument("--model_path", required=True)
     parser.add_argument("--data_path", required=True)

@@ -93,16 +93,135 @@ VARIANTS = {
         "model_type": "diffusionvl_qwen3_5",
         "mask_token_id": 248319,
     },
+    "openpangu_vl": {
+        "files": [
+            "configuration_diffusionvl_openpangu_vl.py",
+            "modeling_diffusionvl_openpangu_vl.py",
+            "processing_diffusionvl_openpangu_vl.py",
+        ],
+        # openPangu-VL has no transformers-native implementation, so its runtime
+        # (vendored under train/llava/model/openpangu_remote) is shipped inside
+        # the checkpoint. The files are copied FLAT next to the three above:
+        # transformers' dynamic-module loader resolves their sibling relative
+        # imports against the checkpoint root, which a nested package would break.
+        "vendor_files": [
+            "configuration_openpangu_vl.py",
+            "modeling_openpangu_embedded.py",
+            "modeling_openpangu_vl.py",
+            "imageprocessor_openpangu_vl.py",
+        ],
+        "auto_map": {
+            "AutoConfig": "configuration_diffusionvl_openpangu_vl.DiffusionVLOpenPanguVLConfig",
+            "AutoModelForCausalLM": "modeling_diffusionvl_openpangu_vl.DiffusionVLOpenPanguVLForConditionalGeneration",
+            "AutoProcessor": "processing_diffusionvl_openpangu_vl.DiffusionVLOpenPanguVLProcessor",
+        },
+        "model_type": "diffusionvl_openpanguvl",
+        "mask_token_id": 46014,  # [unused21]
+    },
 }
+
+# openPangu-VL token ids. A checkpoint trained before the config fix carries
+# null image/video ids and pad_token_id 0, which must not survive packaging.
+OPENPANGU_TOKEN_IDS = {
+    "image_token_id": 46005,  # [unused19]
+    "video_token_id": 144208,  # [unused32]
+    "vision_start_token_id": 45986,  # [unused18]
+    "vision_end_token_id": 46007,  # [unused20]
+    "bos_token_id": 1,  # <s>
+    "pad_token_id": 2,  # </s>
+}
+OPENPANGU_EOS_TOKEN_ID = 45892  # [unused10]
+OPENPANGU_PAD_TOKEN = "</s>"
+OPENPANGU_IMAGE_PROCESSOR_AUTO_MAP = {
+    "AutoImageProcessor": "imageprocessor_openpangu_vl.OpenPanguVLImageProcessor",
+}
+
+
+def _write_json(path, obj):
+    with open(path, "w") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def normalize_openpangu_config(cfg):
+    """Repair token-id fields of an openPangu-VL DiffusionVL config.json in place.
+
+    Returns a list of "field: old -> new" strings for what changed.
+    """
+    changes = []
+
+    def _set(container, key, value, label=None):
+        if container.get(key) != value:
+            changes.append(f"{label or key}: {container.get(key)!r} -> {value!r}")
+            container[key] = value
+
+    for key, value in OPENPANGU_TOKEN_IDS.items():
+        _set(cfg, key, value)
+    # eos may legitimately be a list; only repair a missing/null value.
+    if cfg.get("eos_token_id") is None:
+        _set(cfg, "eos_token_id", OPENPANGU_EOS_TOKEN_ID)
+    # Tie-less lm_head: openPangu-VL never ties embeddings.
+    _set(cfg, "tie_word_embeddings", False)
+
+    text_cfg = cfg.get("text_config")
+    if isinstance(text_cfg, dict):
+        # The text config must not carry null ids that would be flattened onto
+        # the outer config on load.
+        for key in ("image_token_id", "video_token_id"):
+            if text_cfg.get(key) is None:
+                _set(text_cfg, key, OPENPANGU_TOKEN_IDS[key], label=f"text_config.{key}")
+    return changes
+
+
+def normalize_openpangu_tokenizer_config(tok_cfg):
+    """Pin the openPangu tokenizer behaviour the model was trained with.
+
+    * pad token `</s>` (id 2): an old generic training setup replaced it by `<unk>`;
+    * no automatic BOS/EOS: the chat template already writes the literal `<s>`,
+      and the tokenizer class would otherwise default to prepending `<s>` to every
+      encoded chunk.
+    """
+    changes = []
+    for key, value in (("pad_token", OPENPANGU_PAD_TOKEN), ("add_bos_token", False), ("add_eos_token", False)):
+        if tok_cfg.get(key) != value:
+            changes.append(f"{key}: {tok_cfg.get(key)!r} -> {value!r}")
+            tok_cfg[key] = value
+    return changes
+
+
+def build_openpangu_preprocessor_config(cfg, existing=None):
+    """preprocessor_config.json for the openPangu patch packer.
+
+    The base checkpoint ships a *Qwen2VL* preprocessor config (temporal patch 2,
+    do_resize, ...), which is the wrong recipe for openPangu's raw-patch format
+    and must not be copied. Pixel limits follow the training run saved in config.json.
+    """
+    existing = existing or {}
+    pp = {
+        "image_processor_type": "OpenPanguVLImageProcessor",
+        "auto_map": dict(OPENPANGU_IMAGE_PROCESSOR_AUTO_MAP),
+    }
+    keep_existing_limits = existing.get("image_processor_type") == "OpenPanguVLImageProcessor"
+    for key, default in (("min_pixels", 50176), ("max_pixels", 3312400)):
+        if keep_existing_limits and existing.get(key) is not None:
+            pp[key] = int(existing[key])
+        elif cfg.get(key) is not None:
+            pp[key] = int(cfg[key])
+        else:
+            pp[key] = default
+    return pp
 
 
 def main():
     parser = argparse.ArgumentParser(description="Add self-contained inference files to a DiffusionVL checkpoint.")
     parser.add_argument("--ckpt_path", type=str, required=True, help="Path to the trained checkpoint directory.")
-    parser.add_argument("--variant", type=str, default=None, choices=["qwen3vl", "qwen3_5"],
+    parser.add_argument("--variant", type=str, default=None, choices=["qwen3vl", "qwen3_5", "openpangu_vl"],
                         help="Model variant. If not specified, auto-detect from config.json model_type.")
     parser.add_argument("--src_dir", type=str, default=None,
                         help="Directory containing the self-contained .py files (default: same dir as this script).")
+    parser.add_argument("--vendor_dir", type=str, default=None,
+                        help="openpangu_vl only: directory holding the vendored openPangu-VL runtime "
+                             "(default: <repo>/train/llava/model/openpangu_remote).")
     parser.add_argument("--backfill_from", type=str, default=None,
                         help="Base checkpoint to copy missing processor/tokenizer files from "
                              "(default: whatever mm_vision_tower points at).")
@@ -124,7 +243,9 @@ def main():
             with open(config_path) as f:
                 cfg = json.load(f)
             mt = cfg.get("model_type", "")
-            if "qwen3_5" in mt:
+            if "openpangu" in mt:
+                variant_key = "openpangu_vl"
+            elif "qwen3_5" in mt:
                 variant_key = "qwen3_5"
             elif "qwen3vl" in mt or "qwen3_vl" in mt:
                 variant_key = "qwen3vl"
@@ -146,6 +267,20 @@ def main():
         shutil.copy2(src, dst)
         print(f"  - {fname}")
 
+    vendor_files = variant.get("vendor_files", [])
+    if vendor_files:
+        vendor_dir = args.vendor_dir or os.path.normpath(
+            os.path.join(src_dir, "..", "..", "train", "llava", "model", "openpangu_remote")
+        )
+        print(f"Copying vendored runtime files from {vendor_dir} ...")
+        for fname in vendor_files:
+            src = os.path.join(vendor_dir, fname)
+            dst = os.path.join(ckpt_path, fname)
+            if not os.path.exists(src):
+                raise FileNotFoundError(f"Vendored runtime file not found: {src}")
+            shutil.copy2(src, dst)
+            print(f"  - {fname}")
+
     # --- Step 2: Update config.json with auto_map + bd3lm fields ---
     config_path = os.path.join(ckpt_path, "config.json")
     if not os.path.exists(config_path):
@@ -160,14 +295,22 @@ def main():
     cfg.setdefault("mask_token_id", variant["mask_token_id"])
     cfg.setdefault("model_type", variant["model_type"])
 
+    is_openpangu = variant_key == "openpangu_vl"
+    if is_openpangu:
+        for change in normalize_openpangu_config(cfg):
+            print(f"Fixed config.json {change}")
+
     # --- Step 2a: Backfill the files the Trainer never wrote ---
     base_path = args.backfill_from or cfg.get("mm_vision_tower")
+    # openPangu's base preprocessor_config.json is a Qwen2VL recipe; the
+    # openPangu one is generated in Step 2c instead of being copied.
+    backfill_files = [f for f in BACKFILL_FILES if not (is_openpangu and f == "preprocessor_config.json")]
     if not args.no_backfill:
         print("Backfilling missing processor/tokenizer files...")
         if not base_path or not os.path.isdir(base_path):
             print(f"  SKIPPED: base checkpoint not available ({base_path!r})")
         else:
-            for fname in BACKFILL_FILES:
+            for fname in backfill_files:
                 dst = os.path.join(ckpt_path, fname)
                 if os.path.exists(dst):
                     print(f"  - {fname}: already present, keeping the checkpoint's own copy")
@@ -204,15 +347,29 @@ def main():
     if os.path.exists(tokenizer_cfg_path):
         with open(tokenizer_cfg_path, "r") as f:
             tok_cfg = json.load(f)
-        if tok_cfg.pop("processor_class", None) is not None:
-            with open(tokenizer_cfg_path, "w") as f:
-                json.dump(tok_cfg, f, indent=2, ensure_ascii=False)
-                f.write("\n")
-            print("Removed processor_class from tokenizer_config.json")
+        tokenizer_changed = tok_cfg.pop("processor_class", None) is not None
+        if is_openpangu:
+            for change in normalize_openpangu_tokenizer_config(tok_cfg):
+                print(f"Fixed tokenizer_config.json {change}")
+                tokenizer_changed = True
+        if tokenizer_changed:
+            _write_json(tokenizer_cfg_path, tok_cfg)
+            print("Updated tokenizer_config.json")
 
     # --- Step 2c: Fix preprocessor_config.json ---
     preprocessor_cfg_path = os.path.join(ckpt_path, "preprocessor_config.json")
-    if os.path.exists(preprocessor_cfg_path):
+    if is_openpangu:
+        # Never keep the base checkpoint's Qwen2VL preprocessor recipe: openPangu
+        # uses a different patch packing. Regenerate it, preserving pixel limits
+        # already tuned on an existing openPangu processor.
+        existing = {}
+        if os.path.exists(preprocessor_cfg_path):
+            with open(preprocessor_cfg_path, "r") as f:
+                existing = json.load(f)
+        pp_cfg = build_openpangu_preprocessor_config(cfg, existing)
+        _write_json(preprocessor_cfg_path, pp_cfg)
+        print(f"Wrote preprocessor_config.json (OpenPanguVLImageProcessor, {pp_cfg['min_pixels']}-{pp_cfg['max_pixels']} pixels)")
+    elif os.path.exists(preprocessor_cfg_path):
         with open(preprocessor_cfg_path, "r") as f:
             pp_cfg = json.load(f)
         if "processor_class" in pp_cfg:

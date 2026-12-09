@@ -59,6 +59,10 @@ def build_vision_projector(config, **kwargs):
             modules.append(SimpleResBlock(config.hidden_size))
         return nn.Sequential(*modules)
 
+    if projector_type == 'openpangu_merger':
+        from .openpangu_projector import LlavaOpenPanguProjector
+        return LlavaOpenPanguProjector(kwargs["vision_cfg"], config.hidden_size)
+
     if projector_type == 'qwen_merger':
         from .qwen_projector import LlavaQwenProjector
         return LlavaQwenProjector(kwargs["vision_cfg"])

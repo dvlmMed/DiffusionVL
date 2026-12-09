@@ -14,6 +14,8 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 
 BOXED_RE = re.compile(r"\\boxed\{([A-Za-z0-9]+)\}")
 QWEN_IMAGE_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+# openPangu-VL's chat template renders an image as [unused18][unused19][unused20].
+OPENPANGU_IMAGE_PLACEHOLDER = "[unused18][unused19][unused20]"
 LLAVA_IMAGE_PLACEHOLDER = "<image>"
 IMAGE_TOKEN_INDEX = -200
 
@@ -36,8 +38,10 @@ def pick_samples(rows, n: int):
 
 
 def normalize_image_placeholder(text: str) -> str:
-    """Convert Qwen's image marker to the placeholder expected by DiffusionVL."""
-    return text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER)
+    """Convert the chat template's image marker to the placeholder expected by DiffusionVL."""
+    return text.replace(QWEN_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER).replace(
+        OPENPANGU_IMAGE_PLACEHOLDER, LLAVA_IMAGE_PLACEHOLDER
+    )
 
 
 def infer_one(model, processor, device, image_path, question, gen_length, steps, temperature):
