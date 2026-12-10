@@ -1,17 +1,25 @@
 ---
 name: diffusionvl-train
 description: >-
-  Convert Qwen3-VL checkpoints (e.g. ms-swift SFT outputs) to the AR2Diffusion /
-  DiffusionVL format, prepare finetune scripts, and launch 8-GPU AR2Diffusion training
-  in tmux on this machine. Use whenever the user mentions AR2Diffusion, DiffusionVL,
-  converting a checkpoint for diffusion training, dvlm/distill finetuning, or asks to
-  "拉起/启动训练" for the medical VLM training pipeline — even if they only give a
-  checkpoint path.
+  Convert Qwen3-VL checkpoints (e.g. ms-swift SFT outputs) or OpenPangu-VL-7B to the
+  AR2Diffusion / DiffusionVL format, prepare finetune scripts, and launch AR2Diffusion
+  training on this machine (Qwen3-VL: 8-GPU in tmux; OpenPangu-VL: 4-GPU, including the
+  convert → train → package → self-contained inference chain and how to run it on GPUs
+  shared with another job). Use whenever the user mentions AR2Diffusion, DiffusionVL,
+  OpenPangu / 盘古 VL, converting a checkpoint for diffusion training, dvlm/distill
+  finetuning, packaging a trained checkpoint for inference, smoke-testing the train/infer
+  chain, or asks to "拉起/启动训练" for the medical VLM training pipeline — even if they
+  only give a checkpoint path.
 ---
 
 # DiffusionVL / AR2Diffusion training pipeline
 
-End-to-end flow: **ms-swift Qwen3-VL checkpoint → AR2Diffusion base ckpt → finetune script → tmux 8-GPU training → verification**.
+Two model families share this repo. **Qwen3-VL** is the main line (Steps 1-4 below).
+**OpenPangu-VL-7B** has its own chain, see
+[OpenPangu-VL: convert → train → package → infer](#openpangu-vl-convert--train--package--infer)
+at the end; read it instead of Steps 1-4 when the checkpoint is OpenPangu.
+
+Qwen3-VL flow: **ms-swift Qwen3-VL checkpoint → AR2Diffusion base ckpt → finetune script → tmux 8-GPU training → verification**.
 
 ## Environment facts (do not re-derive, these cost real debugging time)
 
@@ -139,3 +147,182 @@ Failure triage learned the hard way:
   gradient checkpointing. Restore `GRAD_CKPT=True`.
 - **~30-36s/step with ~50% GPU util and main thread pegged at 100% CPU** → torch 2.9.x
   Conv3d regression (see environment facts).
+
+---
+
+# OpenPangu-VL: convert → train → package → infer
+
+OpenPangu-VL-7B is a separate family (`model_type: diffusionvl_openpanguvl`): 34 layers,
+hidden 4096, biased q/k/v/o, interleaved MRoPE `[10,27,27]`, no QK-norm / DeepStack /
+sliding window. Its runtime is vendored in `train/llava/model/openpangu_remote/` because
+transformers has no native implementation. Everything below was run end to end on full SLAKE
+(see "Reference run"). Commands use the repo venv:
+
+```bash
+cd /public/users/xuemaixuan/codes/DiffusionVL
+PY=.venv/bin/python      # transformers 5.x. Do not use the medevalkit_v2 env (4.57) for OpenPangu.
+```
+
+The `/home/noah/workspace` symlink points at `/public`, not `/public/users`, so
+`/home/noah/workspace/xuemaixuan/...` does not exist on this host. Use `/public/users/xuemaixuan/...`
+(`.venv/bin/torchrun` and other wrappers have a dead shebang for the same reason; use
+`python -m torch.distributed.run`, which the training script already does).
+
+## What differs from the Qwen3-VL chain
+
+| Item | Qwen3-VL | OpenPangu-VL |
+|---|---|---|
+| Image in text | `<\|vision_start\|><\|image_pad\|><\|vision_end\|>` | native `[unused18][unused19][unused20]`; train and infer expand each image to `[45986, -200, 46007]` and splice vision features at `-200` |
+| Image processor | normalises in the processor | `OpenPanguVLImageProcessor` returns raw 0-255 patches (width 588, temporal_patch_size 1) + `image_grid_thw=[1,gh,gw]`; normalisation is on the model side. The base `preprocessor_config.json` is a Qwen2VL recipe and must not be reused |
+| Special ids | eos 151645 | image 46005, video 144208, mask 46014, eos 45892, pad 2 (`</s>`) |
+| Tokenizer | | keep `add_bos_token=false`, `add_eos_token=false` (chat template already emits `<s>`), `pad_token="</s>"` |
+| GPUs | 8 | 4 (script default `GPU_NUM=4`) |
+| Global batch | 32 = 4 x 1 x 8 GPUs | 32 = per-device 4 x accum 2 x 4 GPUs |
+
+## Step 1 — Convert OpenPangu-VL-7B → AR2Diffusion base
+
+```bash
+$PY scripts/diffusionvl_prepare/convert_openpanguvl_to_diffusionvl.py \
+  --source_path <OpenPangu-VL-7B dir> \
+  --dest_path /public/users/xuemaixuan/data/dvlm/ckpt/OpenPangu-VL-7B-AR2Diffusion
+```
+
+Result is 2 safetensors shards (18 GB) plus `projector.safetensors`, `vision_tower.safetensors`
+and `vision_config.json`. The vision tower loader tries the `vision_tower.safetensors` sidecar
+first, then a merged `model.safetensors`, then the shards in `model.safetensors.index.json`, so
+the sidecars are optional. `--emit-sidecars` writes the legacy split layout (duplicates the
+visual weights); skip it unless you need that layout. The existing base ckpt (converted
+2026-11-03) already works for training, so reconvert only when the source model changes, and if you
+do, repeat the Step 2 smoke (6 steps) before a long run.
+
+## Step 2 — Train
+
+```bash
+bash train/scripts/diffusionvl_openpanguvl_finetune_dvlm_distill_20k.sh <num_node> <gpu_num> <run_name> [block_size=8] [epochs=5]
+```
+
+Defaults: ZeRO-2 (`scripts/zero2.json`), bf16, gradient checkpointing ON, lr 1e-5 cosine,
+warmup 0.03, `model_max_length 8192`, block size 8, global batch 32. Keep gradient checkpointing
+on at per-device 4: without it long batches OOM, same as the Qwen3 line.
+
+Every path is derived from the script location and can be overridden by environment variable:
+
+| Variable | Default | Use |
+|---|---|---|
+| `CUDA_VISIBLE_DEVICES` | `0,1,2,3` | pick GPUs; `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set so indices match `nvidia-smi` |
+| `PRETRAINED_CHECKPOINT` | `<data>/ckpt/OpenPangu-VL-7B-AR2Diffusion` | base from Step 1 |
+| `DATA_PATH`, `IMAGE_FOLDER` | 20k distill ShareGPT json, `/home/noah/workspace/rocket/Dataset/dvlm_distill_qwen38` | data; the json holds absolute image paths |
+| `OUTPUT_ROOT` | `<data>/outputs/diffusionvl_openpanguvl_dvlm_distill` | run dir is `$OUTPUT_ROOT/$RUN_NAME` |
+| `PER_DEVICE_BS`, `GRAD_ACCUM` | 4, 2 | keep the product at 8 for global batch 32 on 4 GPUs |
+| `MAX_STEPS` | -1 | set e.g. 6 for a smoke run |
+| `SAVE_STRATEGY` | `epoch` | `no` for smoke |
+| `DATALOADER_WORKERS` | 4 | |
+| `DEEPSPEED_CFG` | `scripts/zero2.json` | |
+| `TRAIN_ENTRY` | `llava/train/train_mem.py` | swap in a wrapper, see "Sharing GPUs" |
+| `MASTER_PORT` | 29523 | pick a free one per concurrent job |
+
+`train.py` auto-resumes from `checkpoint-*` in the run dir, so a new `RUN_NAME` is a fresh run.
+
+The 20k distill json is ShareGPT, one image per row, `image` stored as a one-element list. Pull a
+sub-slice by id prefix (SLAKE rows start `SLAKE_`) rather than using `SLAKE/train.json` from older
+scripts: `/public/users/rocket/Dataset/dvlm_distill_qwen38/SLAKE/train.json` does not exist, and
+`SLAKE/data.json` has the same 7278 ids but different answer text.
+
+## Step 3 — Package the trainer output (required before inference or eval)
+
+The trainer output is weights + tokenizer only. `AutoProcessor` cannot load it.
+
+```bash
+$PY scripts/diffusionvl_prepare/add_self_contained_to_ckpt.py \
+  --ckpt_path <run_dir or run_dir/checkpoint-N> --variant openpangu_vl
+$PY .agents/skills/diffusionvl-train/scripts/check_openpangu_ckpt.py <same path>   # must print OK
+```
+
+It copies the three `*_diffusionvl_openpangu_vl.py` files and flat-copies the vendored
+`configuration_openpangu_vl.py`, `modeling_openpangu_embedded.py`, `modeling_openpangu_vl.py`,
+`imageprocessor_openpangu_vl.py` into the checkpoint **root** (transformers resolves sibling
+relative imports from the root, so nesting breaks loading). It also repairs old outputs
+(`image_token_id`/`video_token_id` null, `pad_token_id` 0, `pad_token` `<unk>`), writes `auto_map`,
+points `mm_vision_tower` at the checkpoint itself, and regenerates `preprocessor_config.json`.
+`check_openpangu_ckpt.py` reads files only and exits 1 on the first problem, so run it after every
+repackage, and again after anything that edits the config.
+
+## Step 4 — Self-contained inference (smoke)
+
+```bash
+CUDA_VISIBLE_DEVICES=<gpu> $PY infer_self_contained_batch.py \
+  --model_path <packaged ckpt> --data_path <json> --output_path <out.jsonl> \
+  --num_samples 64 --gen_length 128 --steps 32 --temperature 0.0
+```
+
+- `infer_self_contained_batch.py` reads `row["image"]` as a **string**. Distill rows store a
+  list, so for inference write a copy of the json with `image` set to `row["image"][0]`.
+- `gen_length 128` truncates the answer, so `\boxed{}` extraction reads 0/N here. That is not a
+  model fault; check the text instead (`ok=N fail=0`, no empty output, coherent English).
+- Load warnings about `rope_parameters`, `cache_position` docstrings and `torch_dtype` are harmless.
+- Measured on a shared L20X: 64 samples in 231 s (~3.6 s/sample, 128 tokens, 32 steps); the GPU
+  went from 41.5 GB (neighbour only) to 59.9 GB, so this job added ~18.4 GB.
+
+## Reference run (full SLAKE, 1 epoch)
+
+| | |
+|---|---|
+| Data | 7278 SLAKE rows from the 20k distill json |
+| Config | 4 GPUs x per-device 1 x accum 8 = global 32, 228 optimizer steps, ZeRO-2 |
+| Result | `train_runtime` 4432 s (74 min), `train_loss` 2.807, logged loss 10.60 → 2.22 |
+| Peak memory | ~112 GB/GPU in total during training: the neighbour's ~41 GB plus ~71 GB for this job, under the 72 GB per-process cap |
+| Inference | 64/64 ok, 0 fail, 0 empty |
+| MedEvalKit SLAKE test | 2094 q: total 55.2%, closed 76.6%, open 41.0% (en closed 74.0 / open 41.7; zh closed 79.0 / open 40.3), `\boxed` present in 94.6-99.1% of answers, avg 218 tokens |
+
+Per-device batch was 1 (not 4) because the GPUs were shared; global batch stayed 32 through
+`GRAD_ACCUM=8`. That is a 1-epoch smoke-grade result: it proves the chain, it is not a final model.
+
+## Sharing GPUs with someone else's job
+
+Use when the target GPUs already run another user's process. The aim is that **only your own
+process can be the one that runs out of memory**, and that you can show the neighbour was not
+touched. Slowing the neighbour may be acceptable (ask), losing it is not.
+
+1. **Get the user's explicit consent to co-locate before launching.** An auto-mode classifier may
+   block it as interfering with a workload, which is correct; do not route around the block.
+2. **Record the neighbour first**: its PIDs (`nvidia-smi --query-compute-apps=pid,used_memory --format=csv`,
+   then `ps -o pid,user,etime,cmd -p <pid>`), per-GPU memory, and its log path. Re-check the PIDs
+   after every phase.
+3. **Cap the allocator per process** so your process OOMs before the neighbour can be squeezed:
+   `scripts/run_capped.py` (`torch.cuda.set_per_process_memory_fraction`). Inference/eval worker:
+   `GPU_MEM_CAP_GB=40 $PY .agents/skills/diffusionvl-train/scripts/run_capped.py <script.py> <args>`.
+   Training: `TRAIN_ENTRY=.agents/skills/diffusionvl-train/scripts/run_capped.py
+   CAPPED_ENTRY=$PWD/train/llava/train/train_mem.py GPU_MEM_CAP_GB=72 bash train/scripts/...20k.sh ...`.
+   Size the cap from the neighbour: it held ~41 GB/GPU, and my cap plus its memory must stay under
+   the card total (139.8 GB). Training peaked at ~112 GB/GPU total, i.e. ~71 GB mine.
+4. **Own process group + watchdog.** Start the job with `setsid` and find its real pgid with
+   `ps -eo pid,pgid,cmd | grep <launcher>` (`$!` and `ps -p $!` right after `setsid ... &` can give a
+   wrapper that exits, leaving an empty pgid). Then:
+   `setsid nohup bash .agents/skills/diffusionvl-train/scripts/gpu_share_watchdog.sh <pgid> <log> 4,5,6,7 <foreign pids...> &`.
+   It samples every 5 s and TERM/KILLs **only your pgid** if free memory on those GPUs drops below
+   `MIN_FREE_MIB` (14000) or any neighbour PID disappears. Never `pkill`/`pgrep -f` broadly: many
+   unrelated DiffusionVL jobs share this box.
+5. **Throughput of the neighbour** (only if the user wants it protected): compare its step time
+   window against its own baseline, but first rule out its own periodic eval/checkpoint steps.
+   In the reference run a 300 s window looked like interference and was the neighbour's own eval step.
+   When the user accepts slowdown, log it and do not kill your job over it.
+6. **After the run**: neighbour PIDs alive, GPU memory back to its baseline, no process of yours
+   left, watchdog log has no `WATCHDOG:` line.
+
+If a Bash call is refused because the auto-mode classifier is unavailable, nothing ran. Verify with a
+read-only command (`git status`, `ls`, `ps`) before retrying; do not assume it executed.
+
+## OpenPangu failure triage
+
+- **Processor/model fails to load, `auto_map` or import error** → checkpoint not packaged, or
+  packaged by an older script. Run Step 3 and `check_openpangu_ckpt.py`.
+- **Output is repeated tokens / disagrees with training** → old config with null image/video ids or
+  `pad_token_id` 0. Repackage.
+- **`expected N image placeholders, got M`** → the prompt used a `{"type":"image"}` block instead of
+  the literal `<image>` marker; the processor then drops the image and the model answers blind.
+- **Multi-GPU inference "device mismatch"** → the vision tower is pinned to one device in
+  `from_pretrained`; load on a single GPU.
+- **`ModuleNotFoundError` for `pylatexenc`/`rouge`/`pydash`/`blobfile` in MedEvalKit** → see the
+  `dvlm-parallel-eval` skill (OpenPangu section) rather than pip-installing into this venv.
+- **`torchrun: cannot execute: required file not found`** → dead shebang from the mount path; use
+  `python -m torch.distributed.run`.
