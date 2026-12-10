@@ -12,10 +12,14 @@ export NCCL_IB_GID_INDEX=3
 export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-eth0}
 export NCCL_DEBUG=WARN
 export PYTORCH_ALLOC_CONF=${PYTORCH_ALLOC_CONF:-expandable_segments:True}
+# Index GPUs by PCI bus id so "4,5,6,7" means the same cards as nvidia-smi shows.
+export CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-PCI_BUS_ID}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3}
-export UV_CACHE_DIR=${UV_CACHE_DIR:-/home/noah/workspace/xuemaixuan/codes/DiffusionVL/.uv-cache}
-
-REPO_ROOT="/home/noah/workspace/xuemaixuan/codes/DiffusionVL"
+# Paths are derived from this script's location (and overridable through the
+# environment) so the run does not depend on how /home/noah/workspace is mounted.
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+DATA_ROOT="${DATA_ROOT:-$(cd "${REPO_ROOT}/../../data/dvlm" && pwd)}"
+export UV_CACHE_DIR=${UV_CACHE_DIR:-${REPO_ROOT}/.uv-cache}
 TRAIN_ROOT="${REPO_ROOT}/train"
 export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-${REPO_ROOT}/.torch-extensions}
 export TORCH_HOME=${TORCH_HOME:-${REPO_ROOT}/.torch-home}
@@ -25,10 +29,12 @@ if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
 fi
 export PYTHONPATH="${TRAIN_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
-PRETRAINED_CHECKPOINT="/home/noah/workspace/xuemaixuan/data/dvlm/ckpt/OpenPangu-VL-7B-AR2Diffusion"
-DATA_PATH="/home/noah/workspace/xuemaixuan/data/dvlm/dataset/dvlm_distill_qwen38_with_think_sharegpt.json"
-IMAGE_FOLDER="/home/noah/workspace/rocket/Dataset/dvlm_distill_qwen38"
-OUTPUT_ROOT="/home/noah/workspace/xuemaixuan/data/dvlm/outputs/diffusionvl_openpanguvl_dvlm_distill"
+PRETRAINED_CHECKPOINT="${PRETRAINED_CHECKPOINT:-${DATA_ROOT}/ckpt/OpenPangu-VL-7B-AR2Diffusion}"
+DATA_PATH="${DATA_PATH:-${DATA_ROOT}/dataset/dvlm_distill_qwen38_with_think_sharegpt.json}"
+IMAGE_FOLDER="${IMAGE_FOLDER:-/home/noah/workspace/rocket/Dataset/dvlm_distill_qwen38}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${DATA_ROOT}/outputs/diffusionvl_openpanguvl_dvlm_distill}"
+# Entry point; override to wrap train() (e.g. to cap per-process GPU memory).
+TRAIN_ENTRY="${TRAIN_ENTRY:-llava/train/train_mem.py}"
 
 NUM_NODES=${1:-1}
 GPU_NUM=${GPU_NUM:-${2:-4}}
@@ -74,9 +80,11 @@ echo "=========================================="
 
 cd "${TRAIN_ROOT}"
 
-torchrun --nproc_per_node="${GPU_NUM}" --nnodes="${NUM_NODES}" \
+# `python -m torch.distributed.run` instead of the `torchrun` wrapper: a venv created
+# under a different mount path leaves wrapper shebangs pointing at a missing interpreter.
+python -m torch.distributed.run --nproc_per_node="${GPU_NUM}" --nnodes="${NUM_NODES}" \
     --master_addr="${MASTER_ADDR}" --master_port="${MASTER_PORT}" --node_rank="${RANK}" \
-    llava/train/train_mem.py \
+    "${TRAIN_ENTRY}" \
     --deepspeed "${DEEPSPEED_CFG:-scripts/zero2.json}" \
     --model_name_or_path "${PRETRAINED_CHECKPOINT}" \
     --version openpangu \
@@ -100,7 +108,7 @@ torchrun --nproc_per_node="${GPU_NUM}" --nnodes="${NUM_NODES}" \
     --per_device_eval_batch_size "${PER_DEVICE_BS}" \
     --gradient_accumulation_steps "${GRAD_ACCUM}" \
     --eval_strategy no \
-    --save_strategy epoch \
+    --save_strategy "${SAVE_STRATEGY:-epoch}" \
     --save_total_limit 5 \
     --learning_rate 1e-5 \
     --weight_decay 0 \
@@ -113,7 +121,7 @@ torchrun --nproc_per_node="${GPU_NUM}" --nnodes="${NUM_NODES}" \
     --model_max_length 8192 \
     --max_pixels 1048576 \
     --gradient_checkpointing "${GRAD_CKPT}" \
-    --dataloader_num_workers 4 \
+    --dataloader_num_workers "${DATALOADER_WORKERS:-4}" \
     --lazy_preprocess True \
     --report_to none \
     --dataloader_drop_last True \
