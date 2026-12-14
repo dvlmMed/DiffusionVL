@@ -301,7 +301,8 @@ touched. Slowing the neighbour may be acceptable (ask), losing it is not.
    `setsid nohup bash .agents/skills/diffusionvl-train/scripts/gpu_share_watchdog.sh <pgid> <log> 4,5,6,7 <foreign pids...> &`.
    It samples every 5 s and TERM/KILLs **only your pgid** if free memory on those GPUs drops below
    `MIN_FREE_MIB` (14000) or any neighbour PID disappears. Never `pkill`/`pgrep -f` broadly: many
-   unrelated DiffusionVL jobs share this box.
+   unrelated DiffusionVL jobs share this box. Never take a pgid from `pgrep -n` either (see the
+   long-run section): it can return someone else's group.
 5. **Throughput of the neighbour** (only if the user wants it protected): compare its step time
    window against its own baseline, but first rule out its own periodic eval/checkpoint steps.
    In the reference run a 300 s window looked like interference and was the neighbour's own eval step.
@@ -311,6 +312,62 @@ touched. Slowing the neighbour may be acceptable (ask), losing it is not.
 
 If a Bash call is refused because the auto-mode classifier is unavailable, nothing ran. Verify with a
 read-only command (`git status`, `ls`, `ps`) before retrying; do not assume it executed.
+
+## OpenPangu long run: one-script chain (train → package → check → eval)
+
+Three scripts in `scripts/` run a whole multi-epoch job. Start the chain inside tmux, then the watchdog.
+
+```bash
+DATA=/abs/path/train.json EPOCHS=3 RUN_NAME=openpanguvl_ep3 \
+  bash .agents/skills/diffusionvl-train/scripts/openpangu_train_eval_chain.sh 2>&1 | tee -a chain.log
+```
+
+| Script | Does | Key env (default) |
+|---|---|---|
+| `openpangu_train_eval_chain.sh` | guard → train → package → `check_openpangu_ckpt.py` → eval | `DATA` (required), `BASE`, `RUN_NAME`, `EPOCHS` (3), `GPUS` (4,5,6,7), `PER_DEVICE_BS` (4), `GRAD_ACCUM` (2), `GRAD_CKPT` (True), `ALLOW_COEXIST`, `GPU_MEM_CAP_GB`, `EVAL_MEM_CAP_GB` (40), `SKIP_TRAIN`, `SKIP_EVAL` |
+| `openpangu_eval_stage.sh` | writes the MedEvalKit yaml and runs it, alone or by hand | `RUN_NAME`, `RUN_DIR` (required), `DATASETS` (SLAKE VQA_RAD PATH_VQA PMC_VQA), `EVAL_BATCH_SIZE` (1), `EVAL_MEM_CAP_GB`, `DRY_RUN=1` |
+| `floor_watchdog.sh` | `<my_pgid> <log> <gpus>`; stops only your pgid when free memory stays below `MIN_FREE_MIB` | `MIN_FREE_MIB` (8000; `0` = log only, never signals), `CONSEC` (2) |
+
+Abort codes of the chain, all before anything launches: 2 = `n_gpus x PER_DEVICE_BS x GRAD_ACCUM` is not 32,
+3 = target GPUs busy and `ALLOW_COEXIST` unset (it lists the PIDs), 4 = neighbour present but `GPU_MEM_CAP_GB`
+unset. Do not edit a chain script while it runs: bash reads it incrementally. That is why the eval stage is a
+separate file that can still be changed mid-run.
+
+**Why per-device 4, accum 2, gradient checkpointing on** (4 GPUs of 143.8 GB, global batch 32, measured):
+
+| Config | Worst-case 128 rows (biggest images, longest text) | Real data, 1024-row sample |
+|---|---|---|
+| pd4 + checkpointing | peak ~77 GB, 10.6 s/step | 6.34 s/step, peak 73-80 GB |
+| pd8 + checkpointing | peak ~126 GB, 14.8 s/step | 7.26 s/step, peak 80-99 GB |
+| pd4, no checkpointing | OOM at 142.8 GB on 3 of 4 GPUs | not run |
+
+So memory use stays near 55% of the card by design; a larger batch is slower and risks OOM hours in. Eval
+workers peak at 17-28 GB, so eval does not fill the card either.
+
+**Run size facts** (224,664 rows): 7,020 steps/epoch (`drop_last`), 21,063 steps for 3 epochs, about 6 s/step
+alone. A neighbour training job at 100% util on the same GPUs doubled that to 13-14 s/step. Each
+`checkpoint-N` is ~131 GB (115 GB DeepSpeed optimizer state, 17 GB weights) and `save_total_limit` is 5.
+`SAVE_STRATEGY=epoch` means **no checkpoint exists until the end of epoch 1**; a crash before then loses
+everything. Add `--save_steps` in the training script if that risk matters more than the disk.
+
+**Eval batch size stays 1.** In a 96-question SLAKE probe, batch 8 and 16 were 2.9-3.3x faster, but the final
+`\boxed{}` answer differed from batch 1 on ~30% of questions (BD3 right-pads the batch to one `prompt_len`),
+with similar exact-match accuracy (57, 60, 59 of 96). Scores are only comparable at the same batch size.
+
+**Train/test overlap.** Check it before quoting a score. For the combined 224k set: SLAKE (image, question)
+overlap 0; PMC_VQA 16,313 of 34,823 test questions appear verbatim with the same image in training;
+OmniMedVQA 81,226 of 88,996 eval images are in training. Those benchmarks do not measure generalisation here.
+
+**Watchdog.** `floor_watchdog.sh` ignores a neighbour finishing, unlike `gpu_share_watchdog.sh`. Start it with
+the pgid read from `ps -o pgid= -p <chain bash pid>`, via `setsid nohup`. It refuses pgid < 2, non-numeric
+values and its own group. With `MIN_FREE_MIB=0` it only logs, and an OOM then hits whichever process allocates
+first, yours included; the 90 GB allocator cap in `run_capped.py` is a separate switch and still applies.
+
+**Never find a pgid with `pgrep -n` / `pgrep -f` / `ps | grep` when testing a watchdog.** A test that aimed the
+watchdog at `pgrep -n -x sleep` signalled an unrelated, older process group (TERM, then KILL 20 s later).
+Test it with a group you create and read back yourself: `setsid bash -c 'echo $$ > /tmp/t.pid; exec sleep 120' &`,
+then `P=$(cat /tmp/t.pid)` and check `ps -o pid=,pgid=,cmd= -p $P` shows pgid equal to pid and `sleep 120`
+before passing `$P` as the watchdog's pgid. `MIN_FREE_MIB=0` never signals, so it cannot test the kill path.
 
 ## OpenPangu failure triage
 
