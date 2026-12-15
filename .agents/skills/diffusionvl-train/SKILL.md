@@ -324,8 +324,8 @@ DATA=/abs/path/train.json EPOCHS=3 RUN_NAME=openpanguvl_ep3 \
 
 | Script | Does | Key env (default) |
 |---|---|---|
-| `openpangu_train_eval_chain.sh` | guard → train → package → `check_openpangu_ckpt.py` → eval | `DATA` (required), `BASE`, `RUN_NAME`, `EPOCHS` (3), `GPUS` (4,5,6,7), `PER_DEVICE_BS` (4), `GRAD_ACCUM` (2), `GRAD_CKPT` (True), `ALLOW_COEXIST`, `GPU_MEM_CAP_GB`, `EVAL_MEM_CAP_GB` (40), `SKIP_TRAIN`, `SKIP_EVAL` |
-| `openpangu_eval_stage.sh` | writes the MedEvalKit yaml and runs it, alone or by hand | `RUN_NAME`, `RUN_DIR` (required), `DATASETS` (SLAKE VQA_RAD PATH_VQA PMC_VQA), `EVAL_BATCH_SIZE` (1), `EVAL_MEM_CAP_GB`, `DRY_RUN=1` |
+| `openpangu_train_eval_chain.sh` | guard → train → package → `check_openpangu_ckpt.py` → eval | `DATA` (required), `BASE`, `RUN_NAME`, `EPOCHS` (3), `GPUS` (4,5,6,7), `PER_DEVICE_BS` (4), `GRAD_ACCUM` (2), `GRAD_CKPT` (True), `ALLOW_COEXIST`, `GPU_MEM_CAP_GB`, `EVAL_MEM_CAP_GB` (40), `EVAL_MODE` (`ragged`; falls back to `hf` when a neighbour is present, unless set), `SKIP_TRAIN`, `SKIP_EVAL` |
+| `openpangu_eval_stage.sh` | writes the MedEvalKit yaml and runs it, alone or by hand. Works for OpenPangu-VL **and Qwen3-VL** checkpoints | `RUN_NAME`, `RUN_DIR` (required), `EVAL_MODE` (`ragged`; `hf` = old path), `CODE_DIR`, `DATASETS` (SLAKE VQA_RAD PATH_VQA PMC_VQA), `RAGGED_SLOTS` (64), `RAGGED_OVERLAP` (2), `RAGGED_MAX_PROMPT` (1792), `RAGGED_MEM_CAP_GB` (100), `EVAL_BATCH_SIZE` (1, hf only), `WORKERS_PER_GPU` (1), `EVAL_MEM_CAP_GB` (hf only), `DRY_RUN=1` |
 | `floor_watchdog.sh` | `<my_pgid> <log> <gpus>`; stops only your pgid when free memory stays below `MIN_FREE_MIB` | `MIN_FREE_MIB` (8000; `0` = log only, never signals), `CONSEC` (2) |
 
 Abort codes of the chain, all before anything launches: 2 = `n_gpus x PER_DEVICE_BS x GRAD_ACCUM` is not 32,
@@ -350,9 +350,61 @@ alone. A neighbour training job at 100% util on the same GPUs doubled that to 13
 `SAVE_STRATEGY=epoch` means **no checkpoint exists until the end of epoch 1**; a crash before then loses
 everything. Add `--save_steps` in the training script if that risk matters more than the disk.
 
-**Eval batch size stays 1.** In a 96-question SLAKE probe, batch 8 and 16 were 2.9-3.3x faster, but the final
+**Eval = ragged continuous batching by default** (`EVAL_MODE=ragged`; see "Eval stage: ragged" below). The notes
+that follow about batch size and workers per GPU describe the old `EVAL_MODE=hf` path.
+
+**Eval batch size stays 1 (hf mode).** In a 96-question SLAKE probe, batch 8 and 16 were 2.9-3.3x faster, but the final
 `\boxed{}` answer differed from batch 1 on ~30% of questions (BD3 right-pads the batch to one `prompt_len`),
 with similar exact-match accuracy (57, 60, 59 of 96). Scores are only comparable at the same batch size.
+
+**More eval workers per GPU** (`WORKERS_PER_GPU`, wrapper `eval_multiworker.py` in the MedEvalKit
+`dvlm-parallel-eval` skill; `run_eval_matrix.py` itself rejects duplicate `gpus`). Measured with 120 SLAKE
+questions at batch 1 on idle L20X cards: 1 worker 0.299 q/s, 2 workers 0.363 (+21%), 3 and 4 workers 0.371
+(+24%), each worker ~18 GB, answers identical to one worker (120/120). So use 2 or 3, not more. It only
+helps on a card nobody else is using: with a neighbour already at 100% util the extra workers just take
+its time slices. It was never run end to end; the dry run printed 12 chunks over GPUs 4-7 as expected.
+If another user's job is on the same GPUs, ask them first and add `EVAL_MEM_CAP_GB`.
+
+### Eval stage: ragged (default), OpenPangu-VL and Qwen3-VL
+
+`openpangu_eval_stage.sh` now evaluates with the ragged engine of the MedEvalKit `dvlm-parallel-eval` skill
+(`scripts/eval_ragged.py`, `model_name: DiffusionVL_Ragged`). Each row keeps its own BD3 block alignment; only the
+decode step is batched over `RAGGED_SLOTS` slots, with CUDA graphs. Setting used for all numbers below:
+GPUs 4-7, 1 worker per GPU, `RAGGED_SLOTS=64`, `RAGGED_OVERLAP=2`, `RAGGED_MAX_PROMPT=1792`, `GPU_MEM_CAP_GB=100`,
+reasoning, 8 diffusion steps, `low_confidence_static`, `max_new_tokens=1024`, temperature 0, seed 42,
+`min_pixels=147456`, `max_pixels=1048576`, no LLM judge. The stage script sets these; override with the env vars above.
+
+| Model | Baseline | Four datasets (42,694 questions), 4 GPUs | Accuracy vs baseline |
+|---|---|---|---|
+| OpenPangu-VL (`openpanguvl_combined224k_ep3`) | HF batch 1 | generation ~10 h 02 min -> ~20 min; end to end 10 h 05 min -> 21.6 min | within +-1.1 pt on every dataset, McNemar p >= 0.36 |
+| Qwen3-VL (rocket `..._slake_rad_onevision`) | HF batch 64 | generation 98.2 min -> 14.3 min (6.9x); end to end 94.4 -> 15.6 min | SLAKE/PATH_VQA/PMC_VQA within 1.1 pt (p >= 0.23); VQA_RAD +4.9 pt (p = 0.014), see below |
+
+- **What "accurate" means here.** Bit-exact only at S=1: Qwen3-VL ragged S=1 equals HF single-question decoding
+  token for token on 32/32 questions. At S>1 bf16 matmuls depend on how many rows are in the batch, so exact text
+  matches batch 1 on only 25-45% of answers (OpenPangu 25-37%; Qwen3-VL SLAKE/VQA_RAD 45%), while for OpenPangu the
+  final answer still matches on 79-90% and accuracy matches within noise.
+  The same config rerun gives identical text.
+- **The baseline is noisy too.** For Qwen3-VL the VQA_RAD gap came from HF batch 64, not from ragged: batch 1 scored
+  49.45%, ragged 50.33% (p = 0.54), batch 64 45.45% (p = 0.044 against batch 1). The likely cause is right padding
+  moving block boundaries (not isolated by an ablation). Compare scores only at the same setting, and expect
+  several points of batch-size noise on small datasets when the baseline is batch 64.
+- **GPUs must be idle.** The stage exits 3 when any process is on `GPUS`, and workers exit 4 if one appears or free
+  memory drops below 8 GB. Nobody else's process is ever signalled. Next to a neighbour use `EVAL_MODE=hf` with
+  `EVAL_MEM_CAP_GB` and get the neighbour owner's consent first (see "Sharing GPUs").
+- **Qwen3-VL checkpoints.** Rocket training outputs contain no `modeling_/configuration_/processing_*.py`: set
+  `CODE_DIR` to a directory of the same training family (check the files' md5 against the pre-training
+  checkpoint). `Qwen3-VL-8B-LLM-SFT-1ep/3ep-AR2Diffusion` contain `processor_config.json`, which makes
+  `AutoProcessor` load the stock `Qwen3VLProcessor`; that class does not replace `<image>`, so the image is dropped
+  (`expected 1 image placeholders, got 0`). Whenever either case applies, the stage script builds a symlink view in
+  `$BASE/ckpt_view/$RUN_NAME` with `make_ckpt_view.py` and evaluates that; the source checkpoint is untouched.
+  The worker log line `[ragged-adapter] engine=...` and `processor=... 自检通过` confirms the right engine and processor.
+- **Prompt length.** Anything over `RAGGED_MAX_PROMPT` stops the whole worker. 1792 covers the four standard
+  datasets (longest prompt 1449 for OpenPangu, 1109 for Qwen3-VL). For other datasets or pixel limits run
+  `prescan_prompt_len.py` (CPU only) first.
+- **Not covered:** `temperature > 0`, `remasking_strategy` other than `low_confidence_static`,
+  `diffusion_steps != 8`, vLLM. Qwen3-VL was validated on one checkpoint, one run per setting.
+- Full measurements and the porting notes: `prep/REPORT_batch_inference.md` sections 9-11 under
+  `/public/users/xuemaixuan/data/dvlm/outputs/diffusionvl_openpanguvl_combined224k/`.
 
 **Train/test overlap.** Check it before quoting a score. For the combined 224k set: SLAKE (image, question)
 overlap 0; PMC_VQA 16,313 of 34,823 test questions appear verbatim with the same image in training;
@@ -379,6 +431,10 @@ before passing `$P` as the watchdog's pgid. `MIN_FREE_MIB=0` never signals, so i
   the literal `<image>` marker; the processor then drops the image and the model answers blind.
 - **Multi-GPU inference "device mismatch"** → the vision tower is pinned to one device in
   `from_pretrained`; load on a single GPU.
+- **Eval stage exits 3 ("ragged mode needs idle GPUs")** → another process is on `GPUS`. Wait, pick other GPUs, or
+  use `EVAL_MODE=hf EVAL_MEM_CAP_GB=<n>` with the owner's consent.
+- **`没有把 <image> 换成 -200` at eval start** → `RUN_DIR` points at a Qwen3-VL directory with
+  `processor_config.json` and the view was bypassed; run the stage script (it builds the view) or `make_ckpt_view.py`.
 - **`ModuleNotFoundError` for `pylatexenc`/`rouge`/`pydash`/`blobfile` in MedEvalKit** → see the
   `dvlm-parallel-eval` skill (OpenPangu section) rather than pip-installing into this venv.
 - **`torchrun: cannot execute: required file not found`** → dead shebang from the mount path; use

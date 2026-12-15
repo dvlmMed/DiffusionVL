@@ -11,7 +11,9 @@
 #   ALLOW_COEXIST=1  GPU_MEM_CAP_GB=<n>   run next to someone else's process (see Sharing GPUs in SKILL.md)
 #   EVAL_MEM_CAP_GB [40]   per-worker cap for the eval stage, applied only if a neighbour is present then
 #   SKIP_TRAIN=1  SKIP_EVAL=1   run only the later stages
-#   (eval stage options: DATASETS, EVAL_BATCH_SIZE, EVALKIT, see openpangu_eval_stage.sh)
+#   (eval stage options: DATASETS, EVALKIT, RAGGED_*, see openpangu_eval_stage.sh)
+#   EVAL_MODE [ragged]   eval stage engine. ragged needs idle GPUs; when a neighbour is present (ALLOW_COEXIST) the
+#                        chain switches the eval stage to hf (capped, batch 1) unless you set EVAL_MODE yourself.
 # The chain never kills anyone else's process. It aborts (exit 3) when GPUs are busy and ALLOW_COEXIST is unset.
 # Global batch must equal GLOBAL_BATCH = n_gpus x PER_DEVICE_BS x GRAD_ACCUM (exit 2 otherwise).
 set -euo pipefail
@@ -85,9 +87,13 @@ $PY "$SCRIPT_DIR/check_openpangu_ckpt.py" "$RUN_DIR"
 if [ -z "${SKIP_EVAL:-}" ]; then
   guard eval
   EVAL_CAP=""
-  if [ -n "${FOREIGN// /}" ]; then EVAL_CAP=${EVAL_MEM_CAP_GB:-40}; fi
-  log "EVAL stage (cap=${EVAL_CAP:-none})"
-  RUN_NAME="$RUN_NAME" RUN_DIR="$RUN_DIR" BASE="$BASE" GPUS="$GPUS" EVAL_MEM_CAP_GB="$EVAL_CAP" \
+  MODE_FOR_EVAL=${EVAL_MODE:-ragged}
+  if [ -n "${FOREIGN// /}" ]; then
+    EVAL_CAP=${EVAL_MEM_CAP_GB:-40}
+    if [ -z "${EVAL_MODE:-}" ]; then MODE_FOR_EVAL=hf; fi   # ragged workers refuse to share a GPU
+  fi
+  log "EVAL stage (mode=$MODE_FOR_EVAL cap=${EVAL_CAP:-none})"
+  RUN_NAME="$RUN_NAME" RUN_DIR="$RUN_DIR" BASE="$BASE" GPUS="$GPUS" EVAL_MEM_CAP_GB="$EVAL_CAP" EVAL_MODE="$MODE_FOR_EVAL" \
     bash "$SCRIPT_DIR/openpangu_eval_stage.sh"
 fi
 log "CHAIN complete"
