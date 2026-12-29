@@ -1,0 +1,12 @@
+# Hybrid commit policy for Qwen3-VL (BD3-LM, block=8) plus the block-causal
+# canvas prefill (P1): whole prompt blocks are encoded in 2048-token extends
+# instead of one 8-token forward per block. Keep prefill_canvas_tokens: 0 in
+# hybrid_qwen.yaml to reproduce the pre-canvas baseline.
+block_size: 8
+mode: hybrid
+threshold: 0.9
+steps: 3
+prefill_canvas_tokens: 2048
+# P2 confirm-fuse: fold each block's confirm forward into the next block's
+# first denoise step (one 2*block_size block-causal extend per block boundary).
+confirm_fuse: true

@@ -1,0 +1,1882 @@
+--- a/sglang/srt/dllm/algorithm/low_confidence.py
++++ b/sglang/srt/dllm/algorithm/low_confidence.py
+@@ -1,20 +1,253 @@
+-from typing import Any, List
++from typing import Any, List, Optional
++
++import os
+ 
+ import torch
+ 
+ from sglang.srt.dllm.algorithm.base import DllmAlgorithm
+ from sglang.srt.dllm.config import DllmConfig
++from sglang.srt.dllm.prefill_canvas import build_canvas_masks
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ 
++_DEBUG_COMMIT = bool(os.environ.get("DVLM_DEBUG_COMMIT"))
++
++
++class _QuotaState:
++    """Per-request commit budget for the quota schedule.
++
++    ``m0`` is the number of still-masked positions when the block started and
++    ``t`` the number of denoise steps already executed for this block.  The
++    quota schedule mirrors LLaDA's ``get_num_transfer_tokens``: with ``S``
++    steps for a block of ``m0`` masks, the first ``m0 % S`` steps commit
++    ``m0 // S + 1`` positions and the rest commit ``m0 // S``.
++    """
++
++    __slots__ = ("t", "m0")
++
++    def __init__(self, m0: int):
++        self.t = 0
++        self.m0 = int(m0)
++
++
++def quota_schedule(m0: int, steps: int, t: int) -> int:
++    """Tokens to commit at step ``t`` for a block that started with ``m0`` masks."""
++    base, rem = divmod(int(m0), int(steps))
++    return base + (1 if t < rem else 0)
++
++
++def select_topk_by_rank(
++    confidence: torch.Tensor,
++    block_mask_index: torch.Tensor,
++    ks: List[int],
++) -> torch.Tensor:
++    """Bool mask (batch, block) selecting the top-``ks[i]`` masked positions."""
++    scores = confidence.masked_fill(~block_mask_index, -float("inf"))
++    # stable=True keeps first-index order among equal scores, matching
++    # torch.argmax's tie-breaking so quota(steps=block_size) reproduces the
++    # threshold=1.0 trajectory token-for-token (flat checkpoints hit ties).
++    order = torch.argsort(scores, dim=1, descending=True, stable=True)
++    rank = torch.empty_like(order)
++    rank.scatter_(
++        1,
++        order,
++        torch.arange(
++            order.shape[1], device=order.device, dtype=order.dtype
++        ).expand_as(order),
++    )
++    k_t = torch.as_tensor(ks, device=confidence.device).unsqueeze(1)
++    return (rank < k_t) & block_mask_index
++
+ 
+ class LowConfidence(DllmAlgorithm):
+-    """Each step unmasks positions whose predicted-token confidence exceeds a
+-    threshold (falling back to the highest-confidence masked position).
++    """Unmask positions by predicted-token confidence.
++
++    Two/three commit policies are supported (``mode`` in the algorithm YAML):
++
++    * ``threshold`` (default, unchanged): commit all positions whose
++      confidence exceeds ``threshold`` (falling back to the single best
++      position).  Behaviour is identical to the historical implementation.
++    * ``quota``: commit a fixed budget of top-confidence positions per step,
++      following LLaDA's schedule for a block that starts with ``m0`` masks and
++      is given ``steps`` denoise steps (``steps == block_size`` degenerates to
++      one token per step and reproduces the ``threshold: 1.0`` trajectory).
++      An explicit ``commit_k`` overrides the schedule with a constant budget.
++    * ``hybrid``: the union of the two — every position above ``threshold`` is
++      committed, and the quota schedule guarantees at least its budget when
++      confidence is flat.  Confident models keep the threshold's larger
++      multi-token commits; flat checkpoints get the quota floor.
+     """
++
++    # DiffusionVL: keep the Triton backend when decode CUDA graphs are enabled.
++    # The canvas/confirm-fuse custom-mask path is Triton-only, and the default
++    # _dllm_attention_backend override would otherwise force FlashInfer.
++    required_attention_backend = "triton"
++    supported_attention_backends = ("triton",)
+ 
+     def __init__(self, config: DllmConfig):
+         super().__init__(config)
+-        self.threshold = config.algorithm_config.get("threshold", 0.95)
++        algorithm_config = config.algorithm_config
++        self.threshold = algorithm_config.get("threshold", 0.95)
++        self.mode = algorithm_config.get("mode", "threshold")
++        if self.mode not in ("threshold", "quota", "hybrid"):
++            raise ValueError(
++                f"Unknown LowConfidence commit mode: {self.mode!r}; "
++                "expected 'threshold', 'quota' or 'hybrid'"
++            )
++        self.steps = int(algorithm_config.get("steps", self.block_size))
++        if self.mode != "threshold" and not 1 <= self.steps <= self.block_size:
++            raise ValueError(
++                f"{self.mode} mode needs 1 <= steps <= block_size "
++                f"({self.block_size}), got {self.steps}"
++            )
++        commit_k = algorithm_config.get("commit_k")
++        self.commit_k = None if commit_k is None else int(commit_k)
++        if self.commit_k is not None and self.commit_k < 1:
++            raise ValueError(f"commit_k must be >= 1, got {self.commit_k}")
++
++    # -- DiffusionVL P1: block-causal canvas prefill ----------------------
++    def _is_canvas_batch(self, forward_batch: ForwardBatch) -> bool:
++        """A DLLM_EXTEND batch carrying more than one block per request."""
++        return (
++            forward_batch.forward_mode.is_dllm_extend()
++            and forward_batch.input_ids.numel()
++            > forward_batch.batch_size * self.block_size
++        )
++
++    def _attach_canvas_mask(
++        self, model_runner, forward_batch: ForwardBatch, prefill_canvas: bool = True
++    ) -> None:
++        prefix_lens = forward_batch.extend_prefix_lens_cpu
++        extend_lens = forward_batch.extend_seq_lens_cpu
++        if prefix_lens is None or extend_lens is None:
++            raise RuntimeError(
++                "canvas prefill needs extend_prefix_lens_cpu and "
++                "extend_seq_lens_cpu on the forward batch"
++            )
++        # The batch's input_ids may still be pinned host memory here; the
++        # kernel needs the mask on the model device.
++        device = model_runner.device
++        mask, indptr = build_canvas_masks(
++            [
++                (int(prefix), int(extend), self.block_size)
++                for prefix, extend in zip(prefix_lens, extend_lens)
++            ],
++            device=device,
++        )
++        # `dllm_prefill_canvas` tells the model to skip the lm_head (pure KV
++        # prefill); a confirm-fused decode round needs its logits, so it only
++        # attaches the mask.
++        forward_batch.dllm_prefill_canvas = bool(prefill_canvas)
++        forward_batch.dllm_canvas_mask = mask
++        forward_batch.dllm_canvas_mask_indptr = torch.tensor(
++            indptr, dtype=torch.int64, device=device
++        )
++        if os.environ.get("DVLM_DEBUG_CANVAS"):
++            print(
++                f"[CANVAS-ATTACH] prefill={bool(prefill_canvas)} "
++                f"specs={[(int(p), int(e)) for p, e in zip(prefix_lens, extend_lens)]} "
++                f"mask={tuple(mask.shape)} ones={int(mask.sum())} indptr={indptr}",
++                flush=True,
++            )
++
++    def run(self, model_runner, forward_batch, algo_states=None):
++        # DiffusionVL P2: a confirm-fused decode round carries per-request
++        # [confirm block | next mask block] extends; handle it before the
++        # pure-canvas prefill branch (both use the block-causal custom mask).
++        fuse_flags = getattr(forward_batch, "dllm_confirm_fuse_flags", None)
++        if fuse_flags is not None and any(fuse_flags):
++            return self._run_confirm_fused(
++                model_runner, forward_batch, algo_states, fuse_flags
++            )
++        if self._is_canvas_batch(forward_batch):
++            # Canvas prefill: one forward writes KV for several whole prompt
++            # blocks with the block-causal mask; there is nothing to denoise
++            # and no logits to commit, so no step() and no token list.
++            self._attach_canvas_mask(model_runner, forward_batch)
++            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++            return out.logits_output, None, None, algo_states, out.can_run_graph
++        return super().run(model_runner, forward_batch, algo_states)
++
++    def _mask_index(self, forward_batch: ForwardBatch) -> torch.Tensor:
++        batch_size = forward_batch.batch_size
++        input_ids = forward_batch.input_ids.view(batch_size, self.block_size)
++        block_mask_index = input_ids == self.mask_id
++        prompt_mask = forward_batch.dllm_prompt_mask
++        if prompt_mask is not None:
++            block_mask_index = torch.where(prompt_mask, False, block_mask_index)
++        return block_mask_index
++
++    def init_step_state(self, forward_batch: ForwardBatch) -> List[Any]:
++        if self.mode == "threshold":
++            return [None] * forward_batch.batch_size
++        counts = self._mask_index(forward_batch).sum(dim=1).tolist()
++        return [_QuotaState(m) for m in counts]
++
++    def _quota_budgets(self, states: List[Any], remaining: List[int]) -> List[int]:
++        ks = []
++        for i in range(len(remaining)):
++            state = states[i] if states is not None else None
++            if not isinstance(state, _QuotaState):
++                # Defensive: FDFO may hand us a fresh block without state.
++                state = _QuotaState(remaining[i])
++                if states is not None:
++                    states[i] = state
++            if self.commit_k is not None:
++                k = self.commit_k
++            else:
++                k = quota_schedule(state.m0, self.steps, state.t)
++            state.t += 1
++            ks.append(max(1, min(k, int(remaining[i]))))
++        return ks
++
++    def _step_blocks(
++        self,
++        input_ids: torch.Tensor,
++        logits: torch.Tensor,
++        block_mask_index: torch.Tensor,
++        states: List[Any],
++    ) -> List[bool]:
++        """Commit one denoise step on in-place ``input_ids`` views (bs, B)."""
++        batch_size = input_ids.shape[0]
++        done = block_mask_index.sum(dim=1) == 0
++
++        x = torch.argmax(logits, dim=-1)
++        probs = torch.nn.functional.softmax(logits, dim=-1)
++        confidence = torch.gather(probs, dim=-1, index=x.unsqueeze(-1)).squeeze(-1)
++        confidence = torch.where(block_mask_index, confidence, -float("inf"))
++
++        if self.mode == "threshold":
++            transfer_index = confidence > self.threshold
++            has_transfer = transfer_index.sum(dim=1) > 0
++            top1_indices = torch.argmax(confidence, dim=1)
++            batch_indices = torch.arange(batch_size, device=top1_indices.device)
++            top1_mask = torch.zeros_like(transfer_index, dtype=torch.bool)
++            top1_mask[batch_indices, top1_indices] = True
++            transfer_index = torch.where(
++                has_transfer.unsqueeze(-1), transfer_index, top1_mask
++            )
++        else:
++            remaining = block_mask_index.sum(dim=1).tolist()
++            ks = self._quota_budgets(states, remaining)
++            floor = select_topk_by_rank(confidence, block_mask_index, ks)
++            if self.mode == "hybrid":
++                transfer_index = (confidence > self.threshold) | floor
++            else:
++                transfer_index = floor
++
++        x = torch.where(block_mask_index, x, input_ids)
++        new_input_ids = torch.where(transfer_index, x, input_ids)
++        if _DEBUG_COMMIT:
++            print(
++                f"[COMMIT] mode={self.mode} done={done.tolist()} "
++                f"prev={input_ids.tolist()} "
++                f"conf={torch.nan_to_num(confidence, neginf=-1.0).tolist()} "
++                f"sel={transfer_index.nonzero().tolist()} "
++                f"new={new_input_ids.tolist()}",
++                flush=True,
++            )
++        # In-place to preserve the input_ids tensor identity (CUDA graph safe).
++        input_ids.copy_(new_input_ids)
++        return done.tolist()
+ 
+     def step(
+         self,
+@@ -26,33 +259,264 @@
+         vocab_size = full_logits.shape[-1]
+         logits = full_logits.view(batch_size, self.block_size, vocab_size)
+         input_ids = forward_batch.input_ids.view(batch_size, self.block_size)
+-        block_mask_index = input_ids == self.mask_id
++        block_mask_index = self._mask_index(forward_batch)
++        return self._step_blocks(input_ids, logits, block_mask_index, states)
++
++    # -- DiffusionVL P2: confirm-fuse ---------------------------------------
++
++    def _fresh_block_state(self, block_mask_index: torch.Tensor):
++        if self.mode == "threshold":
++            return None
++        counts = block_mask_index.sum(dim=1).tolist()
++        return _QuotaState(counts[0])
++
++    def _run_confirm_fused_batched(
++        self,
++        out,
++        algo_states: Optional[List[Any]],
++        fuse_flags: List[bool],
++        flat_ids: torch.Tensor,
++        full_logits: torch.Tensor,
++        prompt_mask: Optional[torch.Tensor],
++        extend_lens,
++    ):
++        """Vectorised confirm-fuse handling for ``batch_size > 1``.
++
++        Same semantics as the per-request loop below, but all fused and all
++        normal requests are each stepped in one batched ``_step_blocks`` call,
++        removing per-request Python loops, small kernel launches and GPU syncs.
++        """
++        block_size = self.block_size
++        batch_size = len(extend_lens)
++        vocab_size = full_logits.shape[-1]
++        device = flat_ids.device
++        if algo_states is None:
++            algo_states = [None] * batch_size
++
++        starts = []
++        offset = 0
++        for width in extend_lens:
++            starts.append(offset)
++            offset += int(width)
++        flat_ids_cpu = flat_ids.tolist()
++
++        fused_rows = []
++        normal_rows = []
++        for i in range(batch_size):
++            width = int(extend_lens[i])
++            start = starts[i]
++            fused = bool(fuse_flags[i]) if fuse_flags is not None else False
++            if fused:
++                if width != 2 * block_size:
++                    raise RuntimeError(
++                        f"confirm-fuse needs a 2*block_size extend, got {width}"
++                    )
++                fused_rows.append((i, start, start + block_size, start + width))
++            else:
++                if width != block_size:
++                    raise RuntimeError(
++                        f"unexpected non-fused extend width {width} in a "
++                        f"confirm-fused batch (block_size={block_size})"
++                    )
++                normal_rows.append((i, start, start + width))
++
++        next_token_ids_list: List[List[int]] = [None] * batch_size
++        accept_length_per_req_cpu: List[int] = [0] * batch_size
++        states_out: List[Any] = [None] * batch_size
++
++        def row_bounds(row):
++            if len(row) == 4:
++                return row[1], row[2], row[3]
++            return row[1], row[1], row[2]
++
++        def step_group(rows):
++            row_idx = []
++            mask_parts = []
++            for row in rows:
++                start, mid, end = row_bounds(row)
++                lo, hi = (mid, end) if len(row) == 4 else (start, end)
++                row_idx.extend(range(lo, hi))
++                part = flat_ids[lo:hi] == self.mask_id
++                if prompt_mask is not None:
++                    part = torch.where(prompt_mask[lo:hi], False, part)
++                mask_parts.append(part)
++            ids_g = torch.stack(
++                [
++                    flat_ids[(mid if len(row) == 4 else start):end]
++                    for row in rows
++                    for start, mid, end in [row_bounds(row)]
++                ],
++                dim=0,
++            )
++            masks = torch.stack(mask_parts, dim=0)
++            idx_t = torch.tensor(row_idx, dtype=torch.long, device=device)
++            logits_g = full_logits.index_select(0, idx_t).view(
++                len(rows), block_size, vocab_size
++            )
++            return row_idx, ids_g, masks, logits_g
++
++        if fused_rows:
++            row_idx, ids_g, masks, logits_g = step_group(fused_rows)
++            if self.mode == "threshold":
++                states = [None] * len(fused_rows)
++            else:
++                counts = masks.sum(dim=1).tolist()
++                states = [_QuotaState(m) for m in counts]
++            self._step_blocks(ids_g, logits_g, masks, states)
++            updated = ids_g.tolist()
++            flat_ids.index_copy_(
++                0,
++                torch.tensor(row_idx, dtype=torch.long, device=device),
++                ids_g.reshape(-1),
++            )
++            for j, (i, start, mid, end) in enumerate(fused_rows):
++                next_token_ids_list[i] = flat_ids_cpu[start:mid] + updated[j]
++                accept_length_per_req_cpu[i] = block_size
++                states_out[i] = states[j]
++
++        if normal_rows:
++            row_idx, ids_g, masks, logits_g = step_group(normal_rows)
++            carried_states = [algo_states[i] for i, _s, _e in normal_rows]
++            need_counts = self.mode != "threshold" and any(
++                s is None for s in carried_states
++            )
++            counts = masks.sum(dim=1).tolist() if need_counts else None
++            states = []
++            for j, carried in enumerate(carried_states):
++                if carried is None:
++                    carried = (
++                        None
++                        if self.mode == "threshold"
++                        else _QuotaState(counts[j])
++                    )
++                states.append(carried)
++            done = self._step_blocks(ids_g, logits_g, masks, states)
++            updated = ids_g.tolist()
++            flat_ids.index_copy_(
++                0,
++                torch.tensor(row_idx, dtype=torch.long, device=device),
++                ids_g.reshape(-1),
++            )
++            for j, (i, start, end) in enumerate(normal_rows):
++                next_token_ids_list[i] = updated[j]
++                accept_length_per_req_cpu[i] = block_size if done[j] else 0
++                states_out[i] = None if done[j] else states[j]
++
++        return (
++            out.logits_output,
++            next_token_ids_list,
++            accept_length_per_req_cpu,
++            states_out,
++            out.can_run_graph,
++        )
++
++    def _run_confirm_fused(
++        self,
++        model_runner,
++        forward_batch: ForwardBatch,
++        algo_states: Optional[List[Any]],
++        fuse_flags: List[bool],
++    ):
++        """Run a confirm-fused decode round.
++
++        Each fused request's extend is ``[confirm block | next mask block]``
++        (``2*block_size`` tokens). One block-causal forward persists the
++        confirm block's final KV *and* produces the next block's first denoise
++        step; the confirm block's tokens are accepted this round and the next
++        block's committed state is carried like any other incomplete block.
++        Non-fused requests in the same batch step normally over one block.
++        """
++        block_size = self.block_size
++        batch_size = forward_batch.batch_size
++        if algo_states is None:
++            algo_states = [None] * batch_size
++        extend_lens = forward_batch.extend_seq_lens_cpu
++        if extend_lens is None:
++            raise RuntimeError(
++                "confirm-fuse needs extend_seq_lens_cpu on the forward batch"
++            )
++        self._attach_canvas_mask(model_runner, forward_batch, prefill_canvas=False)
++        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++        full_logits = out.logits_output.full_logits
++        vocab_size = full_logits.shape[-1]
++        flat_ids = forward_batch.input_ids
+         prompt_mask = forward_batch.dllm_prompt_mask
+-        if prompt_mask is not None:
+-            block_mask_index = torch.where(prompt_mask, False, block_mask_index)
+-        done = block_mask_index.sum(dim=1) == 0
+-
+-        x = torch.argmax(logits, dim=-1)
+-        probs = torch.nn.functional.softmax(logits, dim=-1)
+-        confidence = torch.gather(probs, dim=-1, index=x.unsqueeze(-1)).squeeze(-1)
+-        confidence = torch.where(block_mask_index, confidence, -float("inf"))
+-
+-        transfer_index = confidence > self.threshold
+-        has_transfer = transfer_index.sum(dim=1) > 0
+-        top1_indices = torch.argmax(confidence, dim=1)
+-        batch_indices = torch.arange(batch_size, device=top1_indices.device)
+-        top1_mask = torch.zeros_like(transfer_index, dtype=torch.bool)
+-        top1_mask[batch_indices, top1_indices] = True
+-        transfer_index = torch.where(
+-            has_transfer.unsqueeze(-1), transfer_index, top1_mask
++
++        if batch_size > 1:
++            return self._run_confirm_fused_batched(
++                out, algo_states, fuse_flags, flat_ids, full_logits,
++                prompt_mask, extend_lens,
++            )
++
++        next_token_ids_list: List[List[int]] = []
++        accept_length_per_req_cpu: List[int] = []
++        states_out: List[Any] = []
++        offset = 0
++        for i in range(batch_size):
++            width = int(extend_lens[i])
++            start = offset
++            offset += width
++            fused = bool(fuse_flags[i]) if fuse_flags is not None else False
++            if fused:
++                if width != 2 * block_size:
++                    raise RuntimeError(
++                        f"confirm-fuse needs a 2*block_size extend, got {width}"
++                    )
++                mid = start + block_size
++                confirm_ids = flat_ids[start:mid].clone()
++                next_ref = flat_ids[mid : start + width]
++                next_mask = next_ref == self.mask_id
++                if prompt_mask is not None:
++                    next_mask = torch.where(
++                        prompt_mask[mid : start + width], False, next_mask
++                    )
++                next_mask_2d = next_mask.unsqueeze(0)
++                state = self._fresh_block_state(next_mask_2d)
++                self._step_blocks(
++                    next_ref.view(1, block_size),
++                    full_logits[mid : start + width].view(1, block_size, vocab_size),
++                    next_mask_2d,
++                    [state],
++                )
++                # The confirm block's final tokens are emitted this round; the
++                # next block stays "incomplete" so its KV is persisted later.
++                next_token_ids_list.append(
++                    confirm_ids.tolist() + flat_ids[mid : start + width].tolist()
++                )
++                accept_length_per_req_cpu.append(block_size)
++                states_out.append(state)
++            else:
++                if width != block_size:
++                    raise RuntimeError(
++                        f"unexpected non-fused extend width {width} in a "
++                        f"confirm-fused batch (block_size={block_size})"
++                    )
++                block_ref = flat_ids[start : start + width]
++                mask_index = block_ref == self.mask_id
++                if prompt_mask is not None:
++                    mask_index = torch.where(
++                        prompt_mask[start : start + width], False, mask_index
++                    )
++                mask_2d = mask_index.unsqueeze(0)
++                carried = algo_states[i]
++                state = carried if carried is not None else self._fresh_block_state(mask_2d)
++                done = self._step_blocks(
++                    block_ref.view(1, block_size),
++                    full_logits[start : start + width].view(1, block_size, vocab_size),
++                    mask_2d,
++                    [state],
++                )[0]
++                next_token_ids_list.append(block_ref.tolist())
++                accept_length_per_req_cpu.append(block_size if done else 0)
++                states_out.append(None if done else state)
++
++        return (
++            out.logits_output,
++            next_token_ids_list,
++            accept_length_per_req_cpu,
++            states_out,
++            out.can_run_graph,
+         )
+ 
+-        x = torch.where(block_mask_index, x, input_ids)
+-        new_input_ids = torch.where(transfer_index, x, input_ids)
+-        # In-place to preserve the input_ids tensor identity (CUDA graph safe).
+-        forward_batch.input_ids.copy_(new_input_ids.view(-1))
+-
+-        return done.tolist()
+-
+ 
+ Algorithm = LowConfidence
+--- a/sglang/srt/dllm/config.py
++++ b/sglang/srt/dllm/config.py
+@@ -16,6 +16,8 @@
+         first_done_first_out_mode: bool = False,
+         requires_separate_context_encoding: bool = False,
+         capture_input_preparation: bool = False,
++        prefill_canvas_tokens: int = 0,
++        confirm_fuse: bool = False,
+         delete_token_id: int | None = None,
+         split_token_id: int | None = None,
+     ):
+@@ -27,6 +29,25 @@
+         self.first_done_first_out_mode = first_done_first_out_mode
+         self.requires_separate_context_encoding = requires_separate_context_encoding
+         self.capture_input_preparation = capture_input_preparation
++        # DiffusionVL P1: encode whole prompt blocks in `prefill_canvas_tokens`
++        # sized extends with a block-causal mask instead of one block per
++        # forward. 0 disables the canvas path (stock behaviour).
++        self.prefill_canvas_tokens = int(prefill_canvas_tokens)
++        if self.prefill_canvas_tokens < 0:
++            raise ValueError(
++                "prefill_canvas_tokens must be >= 0, got "
++                f"{self.prefill_canvas_tokens}"
++            )
++        if 0 < self.prefill_canvas_tokens < block_size:
++            raise ValueError(
++                "prefill_canvas_tokens must be 0 (off) or at least block_size "
++                f"({block_size}), got {self.prefill_canvas_tokens}"
++            )
++        # DiffusionVL P2: fold the per-block confirm forward (a round whose
++        # retained block has no masks left and only persists its final KV) into
++        # the next block's first denoise step as one 2*block_size block-causal
++        # extend. False keeps the stock one-block-per-round behaviour.
++        self.confirm_fuse = bool(confirm_fuse)
+         self.delete_token_id = delete_token_id
+         self.split_token_id = split_token_id
+ 
+@@ -58,6 +79,17 @@
+                 "mask_id": -1,
+                 "algorithm": "Gemma4Renoise",
+             },
++            # DiffusionVL (BD3-LM): block size and mask id live in the checkpoint.
++            "DiffusionVLQwen3VLForConditionalGeneration": {
++                "block_size": getattr(model_config.hf_config, "bd3lm_block_size", 8),
++                "mask_id": getattr(model_config.hf_config, "mask_token_id", 151671),
++            },
++            # openPangu-VL: `[unused21]` is the mask token and the trained block
++            # size is 4; neither is written into the converted config.json.
++            "DiffusionVLOpenPanguVLForConditionalGeneration": {
++                "block_size": getattr(model_config.hf_config, "bd3lm_block_size", 4),
++                "mask_id": getattr(model_config.hf_config, "mask_token_id", 46014),
++            },
+         }
+ 
+         architectures = getattr(model_config.hf_config, "architectures", None) or []
+@@ -235,6 +267,8 @@
+                 algorithm_cls.capture_input_preparation
+                 and algorithm_config.get("capture_input_preparation", True)
+             ),
++            prefill_canvas_tokens=algorithm_config.get("prefill_canvas_tokens", 0),
++            confirm_fuse=algorithm_config.get("confirm_fuse", False),
+             delete_token_id=delete_token_id,
+             split_token_id=split_token_id,
+         )
+--- a/sglang/srt/dllm/mixin/req.py
++++ b/sglang/srt/dllm/mixin/req.py
+@@ -22,12 +22,14 @@
+         self.dllm_config = dllm_config
+         self.dllm_block_offset = 0
+         self.dllm_has_literal_mask = False
++        self.dllm_confirm_fuse = False
+         self.reset_dllm_progress()
+ 
+     def reset_dllm_progress(self: Req):
+         self.dllm_initialized = False
+         self.dllm_incomplete_ids = array("q")
+         self.dllm_algo_state = None
++        self.dllm_confirm_fuse = False
+         self.dllm_phase: Optional[DllmReqPhase] = None
+         if self.dllm_config is None:
+             return
+@@ -104,10 +106,14 @@
+             if self.dllm_initialized:
+                 self.full_untruncated_fill_ids.extend([0] * self.dllm_config.block_size)
+         else:
++            # DiffusionVL P2: the next window starts where the previous round
++            # checkpointed (``checkpoint_kv_cache`` sets ``prefix_len`` to the
++            # extend end). That advances by the actual round length — a whole
++            # prompt canvas chunk or a truncated block — not always by one
++            # block; the old ``+ block_size`` drifted after a canvas prefill
++            # and broke the confirm-fuse prefix/block-offset alignment.
+             self.dllm_block_offset = (
+-                0
+-                if not self.dllm_initialized
+-                else self.dllm_block_offset + self.dllm_config.block_size
++                0 if not self.dllm_initialized else self.prefix_len
+             )
+             self.full_untruncated_fill_ids = (
+                 self.origin_input_ids
+@@ -119,6 +125,48 @@
+             )
+         self.dllm_initialized = True
+ 
++    def dllm_window_pending_masks(self: Req) -> bool:
++        """Whether the current decode window still holds denoise masks.
++
++        Mirrors the algorithm's prompt mask: a ``mask_id`` at an absolute
++        position below ``committed_len`` is a literal prompt/output token, not
++        a pending denoise slot.
++        """
++        cfg = self.dllm_config
++        if cfg is None:
++            return False
++        block_size = cfg.block_size
++        fill = self.full_untruncated_fill_ids
++        prefix = self.prefix_len
++        if prefix + block_size > len(fill):
++            return True
++        committed_len = len(self.origin_input_ids) + len(self.output_ids)
++        base = self.dllm_block_offset
++        mask_id = cfg.mask_id
++        for i in range(block_size):
++            if fill[prefix + i] == mask_id and (base + i) >= committed_len:
++                return True
++        return False
++
++    def dllm_confirm_pending(self: Req) -> bool:
++        """DiffusionVL P2: the retained block is fully committed, so the next
++        round is a pure KV-persistence ("confirm") forward."""
++        cfg = self.dllm_config
++        if cfg is None or cfg.requires_separate_context_encoding:
++            return False
++        if not self.dllm_incomplete_ids:
++            return False
++        block_size = cfg.block_size
++        if len(self.dllm_incomplete_ids) != block_size:
++            return False
++        if not self.kv.holds_kv:
++            return False
++        if self.prefix_len != self.dllm_block_offset:
++            return False
++        if len(self.full_untruncated_fill_ids) - self.prefix_len != block_size:
++            return False
++        return not self.dllm_window_pending_masks()
++
+     def _update_block_offset_for_dllm(self):
+         prefix_len = self.prefix_len
+         if self.dllm_config.requires_separate_context_encoding:
+--- a/sglang/srt/dllm/mixin/scheduler.py
++++ b/sglang/srt/dllm/mixin/scheduler.py
+@@ -137,6 +137,25 @@
+             )
+             return
+ 
++        # DiffusionVL P1: a canvas prefill batch only writes KV for whole
++        # prompt blocks; there are no denoised tokens to commit, so skip the
++        # FDFO write-back below (which asserts block-sized token lists).
++        block_size = self.dllm_config.block_size
++        if (
++            batch.forward_mode.is_dllm_extend()
++            and batch.extend_lens is not None
++            and max(batch.extend_lens) > block_size
++            and not any(getattr(batch, "dllm_confirm_fuse_flags", None) or ())
++        ):
++            self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
++            self.metrics_reporter.report_prefill_stats(
++                batch=batch,
++                prefill_stats=batch.prefill_stats,
++                can_run_cuda_graph=result.can_run_cuda_graph,
++                dp_cooperation_info=batch.dp_cooperation_info,
++            )
++            return
++
+         fdfo_mode = self.dllm_config.first_done_first_out_mode
+         assert not fdfo_mode or result.accept_length_per_req_cpu is not None, (
+             "FDFO dLLM result is missing accept lengths."
+@@ -169,6 +188,52 @@
+                     continue
+ 
+                 next_token_ids = result.next_token_ids[idx]
++
++                if len(next_token_ids) == 2 * block_size:
++                    # DiffusionVL P2 confirm-fuse: the extend was
++                    # [confirm block | next mask block]. Accept the confirm
++                    # block's tokens; the next block (already denoised one
++                    # step) stays incomplete with its carried state.
++                    confirm_ids = next_token_ids[:block_size]
++                    pending_ids = next_token_ids[block_size:]
++                    extend_end = req.extend_end
++                    accepted_end = extend_end - block_size
++                    req.full_untruncated_fill_ids[
++                        accepted_end - block_size : accepted_end
++                    ] = array("q", confirm_ids)
++                    req.full_untruncated_fill_ids[
++                        accepted_end:extend_end
++                    ] = array("q", pending_ids)
++                    req.extend_end = accepted_end
++
++                    len_input = len(req.origin_input_ids)
++                    to_emit = confirm_ids
++                    if accepted_end > len_input:
++                        if accepted_end - block_size < len_input:
++                            to_emit = confirm_ids[len_input - accepted_end :]
++                        self.metrics_reporter.num_generated_tokens += len(to_emit)
++                        req.output_ids.extend(to_emit)
++                        req.update_finish_state(new_accepted_len=len(to_emit))
++                        self._finish_dllm_request_if_needed(req, release_ops)
++
++                    if req.finished():
++                        req.dllm_incomplete_ids = array("q")
++                        req.dllm_algo_state = None
++                        continue
++
++                    req.dllm_incomplete_ids = array("q", pending_ids)
++                    req.dllm_algo_state = (
++                        algo_states[idx] if algo_states is not None else None
++                    )
++                    # Publish the confirm block's KV now (the usual
++                    # finish_dllm_forward checkpoint is skipped while the
++                    # next block is incomplete) and resume at its end.
++                    from sglang.srt.mem_cache.common import checkpoint_kv_cache
++
++                    checkpoint_kv_cache(req, self.tree_cache)
++                    req.dllm_block_offset = accepted_end
++                    continue
++
+                 assert len(next_token_ids) == block_size
+ 
+                 if result.accept_length_per_req_cpu[idx] == 0:
+@@ -340,14 +405,19 @@
+                 DllmReqPhase.INCOMING_PREFILL,
+                 running_batch=running_batch,
+             )
+-            return (
+-                ForwardMode.EXTEND
+-                if self.dllm_config.requires_separate_context_encoding
+-                else ForwardMode.DLLM_EXTEND
+-            )
+-        else:
+-            # Fall back to decode batch
+-            decode_reqs = self.dllm_manager.get_decode_requests()
++            if adder.can_run_list:
++                return (
++                    ForwardMode.EXTEND
++                    if self.dllm_config.requires_separate_context_encoding
++                    else ForwardMode.DLLM_EXTEND
++                )
++            # Fall through to decode: every prefill-phase request may have
++            # flipped to STAGING_DECODE during init_next_round_input (e.g.
++            # a prefix-cache hit leaving a sub-block tail), leaving this pass
++            # empty. Returning an empty batch here would make the scheduler
++            # run on_idle while requests still live in dllm_manager.
++        decode_reqs = self.dllm_manager.get_decode_requests()
++        if decode_reqs:
+             self._process_batch_by_phase(
+                 adder,
+                 decode_reqs,
+@@ -355,7 +425,7 @@
+                 DllmReqPhase.INCOMING_DECODE,
+                 running_batch=running_batch,
+             )
+-            return ForwardMode.DLLM_EXTEND
++        return ForwardMode.DLLM_EXTEND
+ 
+     def _process_batch_by_phase(
+         self,
+@@ -375,7 +445,10 @@
+         incoming_reqs = [req for req in batch if req.dllm_phase == incoming_phase]
+         if incoming_reqs:
+             self.process_dllm_incoming_reqs(
+-                adder, incoming_reqs, running_batch=running_batch
++                adder,
++                incoming_reqs,
++                running_batch=running_batch,
++                want_prefill=(incoming_phase == DllmReqPhase.INCOMING_PREFILL),
+             )
+ 
+     def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
+@@ -406,6 +479,11 @@
+         self.sampling_params_pool.write(new_batch.reqs)
+         new_batch.forward_mode = forward_mode
+         new_batch.decoding_reqs = None
++        # DiffusionVL P2: per-request confirm-fuse markers travel with the
++        # batch into the forward batch (the algorithm reads them there).
++        new_batch.dllm_confirm_fuse_flags = [
++            bool(getattr(req, "dllm_confirm_fuse", False)) for req in can_run_list
++        ]
+ 
+         # Record prefill stats for logging after forward
+         from sglang.srt.managers.scheduler_components.metrics_reporter import (
+@@ -423,8 +501,17 @@
+         adder: PrefillAdder,
+         reqs: List[Req],
+         running_batch: ScheduleBatch,
++        *,
++        want_prefill: bool = True,
+     ) -> AddReqResult:
+-        """Process incoming DLLM requests with resource allocation and preemption."""
++        """Process incoming DLLM requests with resource allocation and preemption.
++
++        ``init_next_round_input`` can flip a fresh request from the incoming
++        prefill/decode pass into the other phase (e.g. a prefix-cache hit that
++        leaves less than one block of prompt, so it must enter the denoise
++        loop directly). Skip such requests here so a batch never mixes canvas
++        prefill and decode-phase requests; they stay queued for the right pass.
++        """
+         res = AddReqResult.CONTINUE
+         for req in reqs:
+             # Check if batch is full
+@@ -444,6 +531,8 @@
+ 
+             # Prepare and add request
+             req.init_next_round_input(self.tree_cache)
++            if req.is_dllm_prefill() != want_prefill:
++                continue
+             res = adder.add_one_req(
+                 req,
+                 has_chunked_req=True,
+--- /dev/null
++++ b/sglang/srt/dllm/prefill_canvas.py
+@@ -0,0 +1,107 @@
++"""Block-causal canvas prefill helpers (DiffusionVL P1 patch).
++
++Block-diffusion generation runs the prompt in blocks of ``block_size``:
++attention is bidirectional inside the block being encoded and causal across
++blocks.  The stock dLLM scheduler feeds the prompt one block per forward, so
++a 16k-token image prompt costs ~2032 forwards.  A *canvas* pass instead
++encodes many whole blocks in one forward and masks attention with
++
++    allowed(q, kv) = kv is in the prefix
++                     or (kv - prefix) // block_size <= q // block_size
++
++for ``q`` an extend offset and ``kv`` a key offset within the same request.
++This module owns the two pure pieces shared by the scheduler, the Triton
++attention backend and our algorithm subclass: how long a canvas chunk may be,
++and the dense mask itself (int8, one byte per element, row-major over
++``extend_len x (prefix_len + extend_len)`` -- the layout the Triton extend
++kernel reads, where prefix columns are skipped by
++``skip_prefix_custom_mask`` but still occupy the row stride).
++"""
++
++from typing import Iterable, List, Sequence, Tuple
++
++import torch
++
++
++def canvas_extend_len(
++    remaining_committed: int,
++    block_size: int,
++    canvas_tokens: int,
++) -> int:
++    """Largest block-aligned extend not exceeding the canvas or the prompt tail.
++
++    ``remaining_committed`` is the number of real (non-mask) prompt tokens
++    left after the prefix; the mask tail (the final partial block that the
++    denoise loop owns) must never be pulled into a canvas pass, so the chunk
++    stops at the last whole block.  Returns 0 when fewer than one whole block
++    is left or the canvas is disabled.
++    """
++    remaining_committed = int(remaining_committed)
++    block_size = int(block_size)
++    canvas_tokens = int(canvas_tokens)
++    if canvas_tokens <= 0 or block_size <= 0 or remaining_committed <= 0:
++        return 0
++    return min(remaining_committed, canvas_tokens) // block_size * block_size
++
++
++def block_causal_mask(
++    prefix_len: int,
++    extend_len: int,
++    block_size: int,
++    device: torch.device = None,
++    dtype: torch.dtype = torch.int8,
++) -> torch.Tensor:
++    """Dense block-causal mask for one canvas request.
++
++    Shape ``(extend_len, prefix_len + extend_len)``; 1 = attend.  Prefix
++    columns are 1 (the kernel never consults them with
++    ``skip_prefix_custom_mask=True``, but keeping them set makes the tensor
++    self-describing and lets eager reference checks use it directly).
++    """
++    prefix_len = int(prefix_len)
++    extend_len = int(extend_len)
++    block_size = int(block_size)
++    if block_size <= 0:
++        raise ValueError(f"block_size must be positive, got {block_size}")
++    if prefix_len < 0 or extend_len < 0:
++        raise ValueError(
++            f"negative lengths: prefix_len={prefix_len}, extend_len={extend_len}"
++        )
++    if extend_len == 0:
++        return torch.zeros((0, prefix_len), dtype=dtype, device=device)
++    kv = torch.arange(prefix_len + extend_len, device=device)
++    q = torch.arange(extend_len, device=device)
++    prefix_ok = kv.unsqueeze(0) < prefix_len
++    kv_ext = (kv - prefix_len).clamp(min=0) // block_size
++    q_blk = q // block_size
++    blocks_ok = kv_ext.unsqueeze(0) <= q_blk.unsqueeze(1)
++    return (prefix_ok | blocks_ok).to(dtype)
++
++
++def build_canvas_masks(
++    requests: Iterable[Sequence[int]],
++    device: torch.device = None,
++) -> Tuple[torch.Tensor, List[int]]:
++    """Concatenate per-request masks for one canvas batch.
++
++    ``requests`` yields ``(prefix_len, extend_len, block_size)`` triples in
++    batch order.  Returns ``(flat_mask, indptr)`` where ``flat_mask`` is the
++    row-major concatenation of each request's mask and ``indptr[i]`` is the
++    element offset where request ``i`` starts (element offsets, not bytes --
++    the dtype is int8 so they coincide).
++    """
++    parts: List[torch.Tensor] = []
++    indptr: List[int] = [0]
++    total = 0
++    for prefix_len, extend_len, block_size in requests:
++        flat = block_causal_mask(
++            prefix_len, extend_len, block_size, device=device
++        ).reshape(-1)
++        parts.append(flat)
++        total += flat.numel()
++        indptr.append(total)
++    if parts:
++        mask = torch.cat(parts)
++    else:
++        mask = torch.zeros((0,), dtype=torch.int8, device=device)
++    return mask, indptr
+--- a/sglang/srt/layers/attention/triton_backend.py
++++ b/sglang/srt/layers/attention/triton_backend.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import os
+ import sys
+ from dataclasses import dataclass, field
+ from types import MappingProxyType
+@@ -479,6 +480,13 @@
+ 
+         self.forward_metadata: ForwardMetadata = None
+         self._verify_mask = None
++        # DiffusionVL: static dense block-causal mask for the confirm-fuse
++        # (2*block_size) dLLM CUDA graph variant.
++        self.cuda_graph_dllm_mask = None
++        self.cuda_graph_dllm_mask_indptr = None
++        self.cuda_graph_dllm_mask_template = None
++        self._dllm_graph_mask_rows = None
++        self._dllm_graph_mask_cols = None
+         # Tree-mask scratch is fetched from the target backend only.
+         self.is_draft_runner = model_runner.is_draft_worker
+ 
+@@ -935,21 +943,90 @@
+         mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
+         return qo_indptr, kv_indptr, custom_mask, mask_indptr
+ 
++    def init_dllm_graph_mask_state(
++        self, max_bs: int, max_width: int, block_size: int
++    ) -> None:
++        """Allocate the static dense mask for the confirm-fuse dLLM graph.
++
++        For a width=2*block_size extend the extend-attention kernel reads the
++        mask row-major with row stride ``prefix + width`` (prefix columns are
++        skipped by ``skip_prefix_custom_mask=True`` but still occupy the
++        stride). The static buffer holds one tightly packed segment per request
++        and is refreshed in place on every replay.
++        """
++        max_width = int(max_width)
++        block_size = int(block_size)
++        if max_width <= block_size:
++            return
++        max_kv_len = max(int(self.max_kv_len), max_width)
++        self.cuda_graph_dllm_mask = torch.zeros(
++            max_bs * max_width * (max_kv_len + max_width),
++            dtype=torch.int8,
++            device=self.device,
++        )
++        self.cuda_graph_dllm_mask_indptr = torch.zeros(
++            (max_bs + 1,), dtype=torch.int64, device=self.device
++        )
++        q = torch.arange(max_width, dtype=torch.int64, device=self.device)
++        kv = torch.arange(max_width, dtype=torch.int64, device=self.device)
++        self.cuda_graph_dllm_mask_template = (
++            (kv.unsqueeze(0) // block_size)
++            <= (q.unsqueeze(1) // block_size)
++        ).to(torch.int8)
++        self._dllm_graph_mask_rows = q
++        self._dllm_graph_mask_cols = kv
++
++    def _update_dllm_graph_mask(
++        self,
++        bs: int,
++        prefix_lens: torch.Tensor,
++        width: int,
++    ) -> None:
++        mask = self.cuda_graph_dllm_mask
++        indptr = self.cuda_graph_dllm_mask_indptr
++        template = self.cuda_graph_dllm_mask_template
++        if mask is None or indptr is None or template is None:
++            raise RuntimeError(
++                "dLLM confirm-fuse CUDA graph mask buffers were not allocated; "
++                "call init_dllm_graph_mask_state first"
++            )
++        prefix = prefix_lens[:bs].to(torch.int64)
++        stride = prefix + width
++        indptr[0] = 0
++        indptr[1 : bs + 1] = torch.cumsum(stride * width, dim=0)
++        rows = self._dllm_graph_mask_rows[:width]
++        cols = self._dllm_graph_mask_cols[:width]
++        idx = (
++            indptr[:bs].view(bs, 1, 1)
++            + prefix.view(bs, 1, 1)
++            + rows.view(1, width, 1) * stride.view(bs, 1, 1)
++            + cols.view(1, 1, width)
++        )
++        values = (
++            template[:width, :width]
++            .unsqueeze(0)
++            .expand(bs, width, width)
++            .reshape(-1)
++        )
++        mask.index_put_((idx.reshape(-1),), values)
++
+     def _update_dllm_buffers(
+         self,
+         plan: IterationIds,
+         bs: int,
+         seq_lens: torch.Tensor,
+         req_pool_indices: torch.Tensor,
++        req_width: Optional[int] = None,
+     ):
+         # The current canvas is passed as dense K/V to extend attention. The
+         # paged read stream must contain only the already encoded context.
+         block_size = self.dllm_block_size
+-        prefix_lens = (seq_lens[:bs] - block_size).clamp_min(0)
++        width = block_size if req_width is None else int(req_width)
++        prefix_lens = (seq_lens[:bs] - width).clamp_min(0)
+         self.qo_indptr[: bs + 1] = torch.arange(
+             0,
+-            (bs + 1) * block_size,
+-            block_size,
++            (bs + 1) * width,
++            width,
+             dtype=torch.int32,
+             device=self.device,
+         )
+@@ -959,6 +1036,8 @@
+         self._window_rails(
+             plan, bs, prefix_lens, req_pool_indices, with_offsets=False, graph=True
+         )
++        if width > block_size:
++            self._update_dllm_graph_mask(bs, prefix_lens, width)
+ 
+     def _update_draft_extend_buffers(
+         self,
+@@ -1031,6 +1110,18 @@
+         seq_lens = forward_batch.seq_lens
+         forward_mode = forward_batch.forward_mode
+         spec_info = forward_batch.spec_info
++        dllm_req_width: Optional[int] = None
++        if forward_mode.is_dllm_extend():
++            input_ids = getattr(forward_batch, "input_ids", None)
++            if (
++                input_ids is not None
++                and bs > 0
++                and input_ids.numel() > 0
++                and input_ids.numel() % bs == 0
++            ):
++                dllm_req_width = input_ids.numel() // bs
++            else:
++                dllm_req_width = self.dllm_block_size
+ 
+         if in_capture:
+             assert forward_batch.encoder_lens is None, "Not supported"
+@@ -1076,6 +1167,7 @@
+                 seq_lens=seq_lens,
+                 forward_mode=forward_mode,
+                 spec_info=spec_info,
++                dllm_req_width=dllm_req_width,
+             )
+             self.forward_metadata = self._build_cuda_graph_forward_metadata(
+                 bs,
+@@ -1084,6 +1176,7 @@
+                 self._fill_cuda_graph_window_out_cache_locs(
+                     forward_batch, in_capture=True
+                 ),
++                dllm_req_width=dllm_req_width,
+             )
+         else:
+             self._apply_cuda_graph_metadata(
+@@ -1093,6 +1186,7 @@
+                 seq_lens=seq_lens,
+                 forward_mode=forward_mode,
+                 spec_info=spec_info,
++                dllm_req_width=dllm_req_width,
+             )
+             # Metadata view is reused from capture; the write loc is the
+             # runner's slot, so only the window write ids need refilling.
+@@ -1343,8 +1437,26 @@
+             qo_indptr = self.qo_indptr
+             qo_indptr[1 : bs + 1] = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
+             qo_indptr = qo_indptr[: bs + 1]
+-            custom_mask = None
+-            mask_indptr = None
++            # DiffusionVL P1: a canvas DLLM_EXTEND batch carries its dense
++            # block-causal mask (rows = extend, cols = prefix + extend) on the
++            # forward batch; ordinary extends carry none.
++            custom_mask = forward_batch.dllm_canvas_mask
++            mask_indptr = (
++                forward_batch.dllm_canvas_mask_indptr
++                if custom_mask is not None
++                else None
++            )
++            if os.environ.get("DVLM_DEBUG_CANVAS"):
++                print(
++                    "[CANVAS-META] extend=%s prefix=%s mask=%s indptr=%s"
++                    % (
++                        forward_batch.extend_seq_lens_cpu,
++                        forward_batch.extend_prefix_lens_cpu,
++                        None if custom_mask is None else tuple(custom_mask.shape),
++                        None if mask_indptr is None else mask_indptr.tolist(),
++                    ),
++                    flush=True,
++                )
+             attn_logits = None
+             attn_lse = None
+             # Defensive GPU-max fallback when extend_seq_lens_cpu is absent.
+@@ -1522,6 +1634,7 @@
+         forward_mode: ForwardMode,
+         spec_info: Optional[SpecInput],
+         out_cache_locs: Dict[str, torch.Tensor],
++        dllm_req_width: Optional[int] = None,
+     ) -> ForwardMetadata:
+         """Construct ForwardMetadata from the current cuda-graph buffer state.
+ 
+@@ -1575,16 +1688,28 @@
+                 windows=self._graph_window_rails(bs, out_cache_locs, with_offsets=True),
+             )
+         elif forward_mode.is_dllm_extend():
++            dllm_width = (
++                self.dllm_block_size
++                if dllm_req_width is None
++                else int(dllm_req_width)
++            )
++            custom_mask = None
++            mask_indptr = None
++            if dllm_width > self.dllm_block_size:
++                # Confirm-fused width: block-causal dense mask in the static
++                # per-replay buffer (refreshed by _update_dllm_buffers).
++                custom_mask = self.cuda_graph_dllm_mask
++                mask_indptr = self.cuda_graph_dllm_mask_indptr[: bs + 1]
+             return ForwardMetadata(
+                 attn_logits=None,
+                 attn_lse=None,
+-                max_extend_len=self.dllm_block_size,
++                max_extend_len=dllm_width,
+                 num_kv_splits=None,
+                 kv_indptr=self.kv_indptr[: bs + 1],
+                 kv_indices=self.cuda_graph_kv_indices,
+                 qo_indptr=self.qo_indptr[: bs + 1],
+-                custom_mask=None,
+-                mask_indptr=None,
++                custom_mask=custom_mask,
++                mask_indptr=mask_indptr,
+                 windows=self._graph_window_rails(
+                     bs, out_cache_locs, with_offsets=False
+                 ),
+@@ -1619,6 +1744,7 @@
+         seq_lens: torch.Tensor,
+         forward_mode: ForwardMode,
+         spec_info: Optional[SpecInput],
++        dllm_req_width: Optional[int] = None,
+     ) -> None:
+         """Shared capture+replay body for the cuda-graph init path.
+ 
+@@ -1641,7 +1767,9 @@
+                 plan, bs, seq_lens, spec_info, req_pool_indices
+             )
+         elif forward_mode.is_dllm_extend():
+-            self._update_dllm_buffers(plan, bs, seq_lens, req_pool_indices)
++            self._update_dllm_buffers(
++                plan, bs, seq_lens, req_pool_indices, req_width=dllm_req_width
++            )
+         elif forward_mode.is_draft_extend_v2():
+             self._update_draft_extend_buffers(
+                 plan, bs, seq_lens, forward_mode, spec_info, req_pool_indices
+--- a/sglang/srt/managers/scheduler_components/prefill_admission.py
++++ b/sglang/srt/managers/scheduler_components/prefill_admission.py
+@@ -395,8 +395,27 @@
+         self.rem_dllm_tokens = (
+             self.rem_input_tokens
+             if dllm_config.requires_separate_context_encoding
+-            else max_running_reqs * self.dllm_block_size
+-        )
++            else max_running_reqs
++            * max(self.dllm_block_size, dllm_config.prefill_canvas_tokens)
++        )
++
++    def _dllm_canvas_limit(self, req: Optional[Req]) -> int:
++        """DiffusionVL P1: canvas token budget for this request, or 0.
++
++        A canvas pass encodes several whole prompt blocks in one DLLM_EXTEND
++        forward with a block-causal mask. It only applies to the plain
++        (non-separate-context) prefill phase; the separate-context algorithms
++        keep their own uncapped EXTEND path, and decode blocks stay one
++        ``block_size`` forward.
++        """
++        if self.dllm_config is None:
++            return 0
++        if self.dllm_config.requires_separate_context_encoding:
++            return 0
++        canvas = self.dllm_config.prefill_canvas_tokens
++        if canvas <= 0 or req is None or not req.is_dllm_prefill():
++            return 0
++        return int(canvas)
+ 
+     def _get_running_request_total_token_offset(self, req: Req) -> int:
+         # Fixed-length requests cannot benefit from the early-EOS estimate.
+@@ -751,7 +770,12 @@
+         if self.memory_budget.prices_by_demand:
+             return self._get_dllm_remain_tokens_by_demand(req, reuses_kv=reuses_kv)
+         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
+-        if not (
++        canvas = self._dllm_canvas_limit(req)
++        if canvas > 0:
++            # Canvas prefill: the chunk may span whole prompt blocks, bounded
++            # by the per-round canvas budget.
++            _rem_tokens = min(_rem_tokens, canvas)
++        elif not (
+             self.dllm_config.requires_separate_context_encoding
+             and req is not None
+             and req.is_dllm_prefill()
+@@ -779,7 +803,10 @@
+         its rows are checkpointed, and a later match must end on the block grid."""
+         separate = self.dllm_config.requires_separate_context_encoding
+         cap = self.rem_dllm_tokens
+-        if not (separate and req is not None and req.is_dllm_prefill()):
++        canvas = self._dllm_canvas_limit(req)
++        if canvas > 0:
++            cap = min(cap, canvas)
++        elif not (separate and req is not None and req.is_dllm_prefill()):
+             cap = min(cap, self.dllm_block_size)
+         if reuses_kv:
+             return max(0, cap)
+@@ -816,11 +843,18 @@
+                 limit = min(limit, self.dllm_block_size)
+             trunc_len = min(limit, remaining)
+         else:
+-            trunc_len = (
+-                min(self.rem_dllm_tokens, self.dllm_block_size)
+-                // self.page_size
+-                * self.page_size
+-            )
++            canvas = self._dllm_canvas_limit(req)
++            if canvas > 0:
++                committed_len = len(req.origin_input_ids) + len(req.output_ids)
++                remaining = max(0, committed_len - prefix_len)
++                limit = min(self.rem_dllm_tokens, canvas, remaining)
++                trunc_len = limit // self.dllm_block_size * self.dllm_block_size
++            else:
++                trunc_len = (
++                    min(self.rem_dllm_tokens, self.dllm_block_size)
++                    // self.page_size
++                    * self.page_size
++                )
+ 
+         return trunc_len
+ 
+@@ -856,9 +890,36 @@
+         self.kv_shard_chunk_pages = chunk
+         return True
+ 
++    def _can_fuse_dllm_confirm(
++        self, req: Req, canvas: int, cand_extend_input_len: int
++    ) -> bool:
++        """DiffusionVL P2: can this confirm round absorb the next block's first
++        denoise step as one 2*block_size extend?"""
++        if self.dllm_config is None or not self.dllm_config.confirm_fuse:
++            return False
++        if self.dllm_config.requires_separate_context_encoding:
++            return False
++        if canvas > 0:
++            return False
++        if self.memory_budget.prices_by_demand:
++            return False
++        if cand_extend_input_len != self.dllm_block_size:
++            return False
++        if self.page_size > 1 and (
++            self.dllm_block_size % self.page_size != 0
++            or req.prefix_len % self.page_size != 0
++        ):
++            return False
++        if self.rem_dllm_tokens < 2 * self.dllm_block_size:
++            return False
++        if int(self.rem_total_tokens) < 2 * self.dllm_block_size + self.page_size:
++            return False
++        return req.dllm_confirm_pending()
++
+     @capacity_decision
+     def add_dllm_staging_req(self, req: Req):
+         assert self.dllm_config is not None
++        req.dllm_confirm_fuse = False
+         # A retained incomplete block runs on the rows it holds (the extend
+         # allocation reuses them), so it is priced and charged no new rows.
+         reuses_kv = (
+@@ -881,6 +942,7 @@
+             return AddReqResult.NO_TOKEN
+ 
+         # Truncate input length to available tokens and update request metadata
++        canvas = self._dllm_canvas_limit(req)
+         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+         if (
+             self.dllm_config.requires_separate_context_encoding
+@@ -890,6 +952,14 @@
+                 cand_extend_input_len,
+                 req.dllm_block_offset - req.prefix_len,
+             )
++        elif canvas > 0:
++            # A canvas must stop at the last whole prompt block: the mask tail
++            # (or a straddling block) belongs to the denoise loop.
++            committed_len = len(req.origin_input_ids) + len(req.output_ids)
++            cand_extend_input_len = min(
++                cand_extend_input_len,
++                max(0, committed_len - req.prefix_len),
++            )
+         if (
+             req.dllm_incomplete_ids
+             or (
+@@ -898,8 +968,39 @@
+             )
+         ) and cand_extend_input_len > _rem_tokens:
+             return AddReqResult.NO_TOKEN
++
++        # DiffusionVL P2 (confirm-fuse): a retained block with no denoise
++        # masks left only has to persist its final KV. Append a fresh mask
++        # block and run [confirm block | next mask block] in one block-causal
++        # extend, saving the dedicated confirm forward per block.
++        block_size = self.dllm_block_size
++        if self._can_fuse_dllm_confirm(req, canvas, cand_extend_input_len):
++            req.dllm_confirm_fuse = True
++            req.full_untruncated_fill_ids.extend(
++                [self.dllm_config.mask_id] * block_size
++            )
++            req.extend_end = req.prefix_len + 2 * block_size
++            self.can_run_list.append(req)
++            max_new_tokens = min(
++                req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
++            )
++            self._update_prefill_budget(
++                0,
++                block_size,
++                max_new_tokens,
++                req.retracted_stain,
++                state_slots=self._state_slots_for_req(req),
++                request_rows=self._request_rows_for_req(req),
++                reuses_kv=False,
++            )
++            return AddReqResult.CONTINUE
+         truncated = cand_extend_input_len > _rem_tokens
+         new_len = min(cand_extend_input_len, _rem_tokens)
++        if canvas > 0:
++            new_len = new_len // self.dllm_block_size * self.dllm_block_size
++            if new_len <= 0:
++                return AddReqResult.NO_TOKEN
++            truncated = truncated or new_len < cand_extend_input_len
+         req.extend_end = req.prefix_len + new_len
+         self.can_run_list.append(req)
+ 
+--- a/sglang/srt/mem_cache/allocation.py
++++ b/sglang/srt/mem_cache/allocation.py
+@@ -664,17 +664,32 @@
+         prefix_in_place = [False] * len(prefix_tensors)
+     device = batch.device
+     req_to_token = batch.req_to_token_pool.req_to_token
+-
++    dllm_config = getattr(batch, "dllm_config", None)
++    fuse_block = dllm_config.block_size if dllm_config is not None else 0
++
++    # DiffusionVL P2 confirm-fuse: a fused round reuses the retained block's
++    # KV rows and appends a fresh ``block_size`` window for the next block's
++    # first denoise step (page-aligned; guaranteed by the staging adder).
++    fuse_extra: list[int] = []
+     for i, req in enumerate(batch.reqs):
+-        if not reuse_kv[i]:
+-            continue
+-        prefix_len = int(prefix_lens_cpu[i])
+-        extend_len = int(extend_lens_cpu[i])
+-        retained_len = len(req.dllm_incomplete_ids)
+-        if extend_len != retained_len:
+-            raise RuntimeError("dLLM FDFO retained KV must be reused as a full block.")
+-        if prefix_len + extend_len > req.kv.kv_allocated_len:
+-            raise RuntimeError("dLLM FDFO retained KV is missing.")
++        extra = 0
++        if reuse_kv[i]:
++            prefix_len = int(prefix_lens_cpu[i])
++            extend_len = int(extend_lens_cpu[i])
++            retained_len = len(req.dllm_incomplete_ids)
++            if extend_len != retained_len:
++                extra = extend_len - retained_len
++                if fuse_block <= 0 or extra != fuse_block:
++                    raise RuntimeError(
++                        "dLLM FDFO retained KV must be reused as a full block."
++                    )
++                if alloc_page_size > 1 and extra % alloc_page_size != 0:
++                    raise RuntimeError(
++                        "dLLM confirm-fuse needs a page-aligned fresh block."
++                    )
++            if prefix_len + retained_len > req.kv.kv_allocated_len:
++                raise RuntimeError("dLLM FDFO retained KV is missing.")
++        fuse_extra.append(extra)
+ 
+     alloc_extend_lens = [
+         0 if reuse_kv[i] else int(extend_lens_cpu[i]) for i in range(len(reuse_kv))
+@@ -710,7 +725,15 @@
+                 batch=batch,
+             )
+ 
+-    reuse_dtype = fresh_slots.dtype if fresh_slots is not None else torch.int64
++    fuse_slots: list = [None] * len(reuse_kv)
++    for i, extra in enumerate(fuse_extra):
++        if extra > 0:
++            fuse_slots[i] = alloc_token_slots(batch.tree_cache, extra)
++
++    probe = fresh_slots
++    if probe is None:
++        probe = next((s for s in fuse_slots if s is not None), None)
++    reuse_dtype = probe.dtype if probe is not None else torch.int64
+     parts: list[torch.Tensor] = []
+     fresh_ptr = 0
+     for i in range(len(reuse_kv)):
+@@ -718,11 +741,14 @@
+         extend_len = int(extend_lens_cpu[i])
+         if reuse_kv[i]:
+             req_idx = int(req_pool_indices_cpu[i])
++            retained_len = len(batch.reqs[i].dllm_incomplete_ids)
+             parts.append(
+-                req_to_token[req_idx, prefix_len : prefix_len + extend_len].to(
++                req_to_token[req_idx, prefix_len : prefix_len + retained_len].to(
+                     reuse_dtype
+                 )
+             )
++            if fuse_slots[i] is not None:
++                parts.append(fuse_slots[i].to(reuse_dtype))
+         else:
+             parts.append(fresh_slots[fresh_ptr : fresh_ptr + extend_len])
+             fresh_ptr += extend_len
+--- a/sglang/srt/model_executor/forward_batch_info.py
++++ b/sglang/srt/model_executor/forward_batch_info.py
+@@ -695,6 +695,19 @@
+     # dLLM committed positions are immutable, including literal mask-token IDs.
+     # None when no request in the batch has a literal mask ID.
+     dllm_prompt_mask: Optional[torch.Tensor] = None
++    # DiffusionVL P1: this DLLM_EXTEND batch is a block-causal canvas prefill
++    # (several whole prompt blocks in one forward). The algorithm sets it
++    # before the forward; models skip lm_head and the Triton backend builds
++    # the block-causal attention mask from it.
++    dllm_prefill_canvas: bool = False
++    # Dense int8 block-causal mask (rows = extend tokens, cols = prefix +
++    # extend) and its per-request element offsets, set by the algorithm for a
++    # canvas pass and consumed by the Triton extend metadata.
++    dllm_canvas_mask: Optional[torch.Tensor] = None
++    dllm_canvas_mask_indptr: Optional[torch.Tensor] = None
++    # DiffusionVL P2: per-request confirm-fuse flags for a DLLM_EXTEND decode
++    # batch. True = the extend is [confirm block | next mask block] (2*block).
++    dllm_confirm_fuse_flags: Optional[List[bool]] = None
+ 
+     # For extend
+     extend_num_tokens: Optional[int] = None
+@@ -1217,6 +1230,7 @@
+             sampling_info=batch.sampling_info,
+             spec_info=batch.spec_info,
+             ragged_verify_layout=ragged_verify_layout,
++            dllm_confirm_fuse_flags=getattr(batch, "dllm_confirm_fuse_flags", None),
+         )
+ 
+         # ScheduleBatch and req_to_token keep allocator-global slot identities,
+@@ -1289,10 +1303,21 @@
+         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
+             block_size = batch.dllm_config.block_size
+             positions_dtype = torch.int64 if is_hip() or _is_npu else torch.int32
++            # DiffusionVL P1: a canvas pass encodes several whole blocks in one
++            # forward, so the block width is per request (batch.extend_lens).
++            # Ordinary decode blocks keep width block_size, unchanged.
++            if isinstance(extend_seq_lens, torch.Tensor):
++                block_lens = [int(x) for x in extend_seq_lens.tolist()]
++            elif extend_seq_lens is not None:
++                block_lens = [int(x) for x in extend_seq_lens]
++            else:
++                block_lens = [block_size] * len(batch.reqs)
+             positions = [
+                 i
+-                for block_offset in (req.dllm_block_offset for req in batch.reqs)
+-                for i in range(block_offset, block_offset + block_size)
++                for block_offset, block_len in zip(
++                    (req.dllm_block_offset for req in batch.reqs), block_lens
++                )
++                for i in range(block_offset, block_offset + block_len)
+             ]
+             if any(req.dllm_has_literal_mask for req in batch.reqs):
+                 # Committed outputs are immutable too when a retracted request
+@@ -1309,9 +1334,20 @@
+                 ).to(device, non_blocking=True)
+                 ret.positions = position_info[: len(positions)]
+                 prompt_lens = position_info[len(positions) :]
+-                ret.dllm_prompt_mask = (
+-                    ret.positions.view(-1, block_size) < prompt_lens[:, None]
+-                )
++                if all(block_len == block_size for block_len in block_lens):
++                    ret.dllm_prompt_mask = (
++                        ret.positions.view(-1, block_size) < prompt_lens[:, None]
++                    )
++                else:
++                    # Canvas batches bypass the algorithm step (whose
++                    # _mask_index is block-shaped); a per-token flag suffices.
++                    lens_per_token = torch.repeat_interleave(
++                        prompt_lens,
++                        torch.tensor(
++                            block_lens, dtype=prompt_lens.dtype, device=device
++                        ),
++                    )
++                    ret.dllm_prompt_mask = ret.positions < lens_per_token
+             else:
+                 # Without literal mask IDs among committed tokens, every mask
+                 # ID in the block is still to be denoised.
+@@ -1835,9 +1871,28 @@
+                         [mrope_positions, text_positions], dim=1
+                     )
+                 elif mrope_positions.numel() == 0:
+-                    mrope_positions = ForwardBatch._expand_mrope_from_input(
+-                        mm_input, seq_lens_cpu[batch_idx]
+-                    )
++                    # A dLLM denoise block that starts past the prompt has no
++                    # saved positions: build the whole extend sequentially.
++                    delta = int(mm_input.mrope_position_delta.reshape(-1)[0].item())
++                    lo = extend_prefix_len
++                    hi = extend_prefix_len + extend_seq_len
++                    mrope_positions = (torch.arange(lo, hi, dtype=torch.int64) + delta)
++                    mrope_positions = mrope_positions.unsqueeze(0).repeat(3, 1)
++                if mrope_positions.shape[1] != extend_seq_len:
++                    # A block can straddle the prompt's end (prompt length not on
++                    # the block grid), so the saved positions cover only part of
++                    # it. Continue them: token i sits at mrope_delta + i.
++                    got = mrope_positions.shape[1]
++                    delta = int(mm_input.mrope_position_delta.reshape(-1)[0].item())
++                    lo = extend_prefix_len + got
++                    hi = extend_prefix_len + extend_seq_len
++                    if hi > lo:
++                        tail = (
++                            torch.arange(lo, hi, dtype=torch.int64) + delta
++                        ).unsqueeze(0).repeat(3, 1)
++                        mrope_positions = torch.cat([mrope_positions, tail], dim=1)
++                    else:
++                        mrope_positions = mrope_positions[:, :extend_seq_len]
+             mrope_positions_list[batch_idx] = mrope_positions
+ 
+         return torch.cat(mrope_positions_list, dim=1)
+--- a/sglang/srt/model_executor/model_runner.py
++++ b/sglang/srt/model_executor/model_runner.py
+@@ -1098,6 +1098,11 @@
+                 gathered_buffer_required=any(self.decode_graph_gather_requirements()),
+             )
+             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
++        # DiffusionVL: confirm-fuse decode graphs also capture a 2*block_size
++        # width variant, so the shared logits buffer needs twice the rows.
++        dllm_config = DllmConfig.from_server_args(self.server_args)
++        if dllm_config is not None and dllm_config.confirm_fuse:
++            max_rows *= 2
+         return max_rows
+ 
+     def _max_decode_capture_tokens(self) -> int:
+--- a/sglang/srt/model_executor/runner/base_runner.py
++++ b/sglang/srt/model_executor/runner/base_runner.py
+@@ -450,7 +450,13 @@
+         )
+         if not capture_bs:
+             return None
+-        return max(capture_bs) * tokens_per_req
++        rows = max(capture_bs) * tokens_per_req
++        from sglang.srt.dllm.config import DllmConfig
++
++        dllm_config = DllmConfig.from_server_args(mr.server_args)
++        if dllm_config is not None and dllm_config.confirm_fuse:
++            rows *= 2
++        return rows
+ 
+     def _decode_autotune_num_tokens(self, batch_size: int) -> int:
+         mr = self.model_runner
+--- a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -154,6 +154,27 @@
+     return processors[0] if len(processors) == 1 else None
+ 
+ 
++# DiffusionVL: dLLM decode-graph width variants. The normal block-denoise
++# round extends block_size tokens; a confirm-fused round extends two blocks
++# with a block-causal custom mask. Both are captured under the same bs keys
++# and distinguished by the attention_variant label.
++DLLM_GRAPH_VARIANT_NORMAL = "dllm_normal"
++DLLM_GRAPH_VARIANT_CONFIRM_FUSED = "dllm_confirm_fused"
++
++
++class _DllmGraphVariants:
++    """Selects the captured dLLM decode-graph variant for one batch."""
++
++    def __init__(self, labels):
++        self.capture_labels = tuple(labels)
++
++    def select(self, forward_batch: ForwardBatch) -> str:
++        flags = getattr(forward_batch, "dllm_confirm_fuse_flags", None)
++        if flags is not None and len(flags) > 0 and all(bool(f) for f in flags):
++            return DLLM_GRAPH_VARIANT_CONFIRM_FUSED
++        return DLLM_GRAPH_VARIANT_NORMAL
++
++
+ # Draft metadata glue: steps between two "draft glue" tally lines per rank
+ DRAFT_GLUE_LOG_EVERY = 1000
+ 
+@@ -410,6 +431,28 @@
+             self.model_runner.model, self.attention_graph_variants
+         )
+ 
++        # DiffusionVL: capture both a block-width graph and a 2*block-width
++        # confirm-fuse graph (Triton backend; the FA4 dLLM path keeps its own
++        # variants). The Triton backend owns the static dense-mask buffer.
++        self._dllm_variant_widths: dict[str, int] = {}
++        if (
++            self.is_dllm
++            and self.dllm_attention is None
++            and self.dllm_config.confirm_fuse
++            and hasattr(self.attn_backend, "init_dllm_graph_mask_state")
++            and not getattr(self.attn_backend, "window_lengths", None)
++        ):
++            self._dllm_variant_widths = {
++                DLLM_GRAPH_VARIANT_NORMAL: self.captured_req_width,
++                DLLM_GRAPH_VARIANT_CONFIRM_FUSED: 2 * self.captured_req_width,
++            }
++            self.attention_graph_variants = _DllmGraphVariants(
++                (
++                    DLLM_GRAPH_VARIANT_NORMAL,
++                    DLLM_GRAPH_VARIANT_CONFIRM_FUSED,
++                )
++            )
++
+         if (
+             self.dllm_attention is not None
+             and self.attention_graph_variants is not None
+@@ -478,12 +521,26 @@
+             )
+ 
+         # Attention backend
++        max_req_width = max(
++            self._dllm_variant_widths.values(), default=self.captured_req_width
++        )
+         self.max_num_token = (
+             max(self.capture_num_tokens)
+             if self.capture_num_tokens is not None
+-            else self.max_bs * self.captured_req_width
+-        )
+-        self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
++            else self.max_bs * max_req_width
++        )
++        backend_max_num_token = (
++            self.max_bs * self.captured_req_width
++            if self._dllm_variant_widths
++            else self.max_num_token
++        )
++        self.attn_backend.init_cuda_graph_state(self.max_bs, backend_max_num_token)
++        if self._dllm_variant_widths:
++            self.attn_backend.init_dllm_graph_mask_state(
++                self.max_bs,
++                max_req_width,
++                self.dllm_config.block_size,
++            )
+ 
+         self.seq_len_fill_value = (
+             self.attn_backend.get_cuda_graph_seq_len_fill_value()
+@@ -784,6 +841,11 @@
+             return None
+         return self.attention_graph_variants.select(forward_batch)
+ 
++    def _dllm_req_width_for_variant(self, attention_variant) -> int:
++        if attention_variant in self._dllm_variant_widths:
++            return self._dllm_variant_widths[attention_variant]
++        return self.captured_req_width
++
+     def _attention_varies_at(self, bs: int) -> bool:
+         sizes = self.attention_variant_sizes
+         return self.attention_graph_variants is not None and (
+@@ -919,11 +981,61 @@
+             self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
+         )
+ 
++    def _can_run_dllm_graph(self, forward_batch: ForwardBatch) -> bool:
++        """Accept the captured dLLM widths only.
++
++        Normal rounds extend one block per request. A confirm-fused round
++        (every request in the batch fused) extends 2*block per request with a
++        block-causal mask; its dense mask lives in the Triton backend's static
++        graph buffer and is refreshed each replay. Canvas prefill, mixed
++        confirm-fuse batches, and any other ragged/masked extend run eagerly.
++        """
++        if not forward_batch.forward_mode.is_dllm_extend():
++            return False
++        if getattr(forward_batch, "dllm_prefill_canvas", False):
++            return False
++        if forward_batch.batch_size <= 0 or forward_batch.input_ids is None:
++            return False
++        block_size = self.dllm_config.block_size
++        flags = getattr(forward_batch, "dllm_confirm_fuse_flags", None)
++        all_fused = (
++            flags is not None
++            and len(flags) > 0
++            and all(bool(flag) for flag in flags)
++        )
++        extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
++        if all_fused:
++            if DLLM_GRAPH_VARIANT_CONFIRM_FUSED not in self._dllm_variant_widths:
++                return False
++            width = 2 * block_size
++            if forward_batch.input_ids.numel() != forward_batch.batch_size * width:
++                return False
++            if extend_lens is not None and any(
++                int(length) != width for length in extend_lens
++            ):
++                return False
++            return True
++        if flags is not None and any(bool(flag) for flag in flags):
++            # Mixed fused/normal batch: only the eager block-causal path can
++            # run per-request widths.
++            return False
++        if getattr(forward_batch, "dllm_canvas_mask", None) is not None:
++            return False
++        if forward_batch.input_ids.numel() != forward_batch.batch_size * block_size:
++            return False
++        if extend_lens is not None and any(
++            int(length) != block_size for length in extend_lens
++        ):
++            return False
++        return True
++
+     def can_run_graph(self, forward_batch: ForwardBatch):
+         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
+             return False
+         # Disable for token embedding overrides (dynamic per-request)
+         if forward_batch.replace_embeds is not None:
++            return False
++        if self.is_dllm and not self._can_run_dllm_graph(forward_batch):
+             return False
+ 
+         ragged_layout = (
+@@ -1407,7 +1519,10 @@
+                                 self.backend.prepare_capture_forward(
+                                     self.model_runner.model,
+                                     enable_compile=bs in self.compile_bs,
+-                                    num_tokens=bs * self.captured_req_width,
++                                    num_tokens=bs
++                                    * self._dllm_req_width_for_variant(
++                                        attention_variant
++                                    ),
+                                     tp_group=get_parallel().tp_group,
+                                 ) as forward,
+                             ):
+@@ -1426,7 +1541,7 @@
+         variant_label: Optional[str] = None,
+         attention_variant: Optional[str] = None,
+     ):
+-        num_tokens = size * self.captured_req_width
++        num_tokens = size * self._dllm_req_width_for_variant(attention_variant)
+         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
+ 
+         # Sanity-check: --debug-cuda-graph requires breakable backend.
+@@ -1666,10 +1781,16 @@
+         self.deepep_adapter.replay()
+ 
+         if not forward_batch.needs_forward_metadata_init():
++            preplan_attention_variant = self._resolve_attention_variant(
++                forward_batch, self.bs
++            )
++            preplan_req_width = self._dllm_req_width_for_variant(
++                preplan_attention_variant
++            )
+             if self.dllm_input_preparation is not None:
+                 slot = self.buffer_registry.get_slot("dllm_input_preparation_state")
+                 source = forward_batch.dllm_input_preparation_state
+-                padded_tokens = self.bs * self.captured_req_width
++                padded_tokens = self.bs * preplan_req_width
+                 slot.buffer[: self.raw_num_token].copy_(source)
+                 slot.reset_padding(self.raw_num_token, padded_tokens)
+                 self.buffers.input_ids[self.raw_num_token : padded_tokens].zero_()
+@@ -1679,7 +1800,8 @@
+                 self._ragged_graph_size
+                 if is_ragged
+                 else self._capture_graph_size(
+-                    bs=self.bs, num_tokens=self.bs * self.captured_req_width
++                    bs=self.bs,
++                    num_tokens=self.bs * preplan_req_width,
+                 )
+             )
+             if is_ragged:
+@@ -1719,7 +1841,7 @@
+                     forward_batch.input_embeds
+                 )
+             variant_label = self._resolve_lora_variant(forward_batch)
+-            attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
++            attention_variant = preplan_attention_variant
+             self._replay_graph_key = self._with_logits_variant(
+                 self._make_graph_key(graph_size_key, variant_label, attention_variant),
+                 self._resolve_logits_variant(
+@@ -1752,18 +1874,21 @@
+             padded_num_tokens = graph_size_key
+             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+         else:
+-            raw_num_token = raw_bs * self.captured_req_width
+             if self.require_mlp_tp_gather:
+                 max_batch_size = self._max_dp_batch_size(forward_batch)
+                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
+             else:
+                 bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+-            padded_num_tokens = bs * self.captured_req_width
++            attention_variant = self._resolve_attention_variant(forward_batch, bs)
++            req_width = self._dllm_req_width_for_variant(attention_variant)
++            raw_num_token = raw_bs * req_width
++            padded_num_tokens = bs * req_width
+             graph_size_key = self._capture_graph_size(
+                 bs=bs, num_tokens=padded_num_tokens
+             )
+ 
+-        attention_variant = self._resolve_attention_variant(forward_batch, bs)
++        if is_ragged:
++            attention_variant = self._resolve_attention_variant(forward_batch, bs)
+         glue_key = self._glue_key(
+             bs, str(forward_batch.forward_mode), attention_variant
+         )

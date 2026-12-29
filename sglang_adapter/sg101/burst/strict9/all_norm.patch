@@ -1,0 +1,49 @@
+--- a/sglang_adapter/diffusionvl_qwen3_vl.py
++++ b/sglang_adapter/diffusionvl_qwen3_vl.py
+@@ -44,6 +44,16 @@
+     return name
+ 
+ 
++def _prepare_qk_hf(self, positions, hidden_states, forward_batch):
++    # The default fused QK path can bypass the RMSNorm module flags.
++    qkv, _ = self.qkv_proj(hidden_states)
++    q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++    q = self.q_norm(q.reshape(-1, self.head_dim).contiguous()).view_as(q)
++    k = self.k_norm(k.reshape(-1, self.head_dim).contiguous()).view_as(k)
++    q, k = self.rotary_emb(positions, q, k)
++    return q, k, v
++
++
+ class DiffusionVLQwen3VLForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+         super().__init__(config, quant_config=quant_config, prefix=prefix)
+@@ -55,6 +65,29 @@
+         # The dLLM runner reads the whole block's logits each denoise step, so
+         # the head must not collapse them to next-token logits.
+         self.logits_processor = LogitsProcessor(self.config, return_full_logits=True)
++        # HF Qwen3VLTextRMSNorm rounds the normalized activation before weight
++        # multiplication. Use explicit QK and residual-stream RMSNorm.
++        norms = [self.model.norm]
++        for layer in self.model.layers:
++            norms.extend((layer.input_layernorm, layer.post_attention_layernorm))
++        changed = 0
++        for norm in norms:
++            if not norm.cast_x_before_out_mul:
++                norm.cast_x_before_out_mul = True
++                changed += 1
++        if not changed:
++            raise RuntimeError('No residual RMSNorm toggled')
++        print('ROUND_NORM_ACTIVE', changed, len(norms), flush=True)
++        from types import MethodType
++        for layer in self.model.layers:
++            attn = layer.self_attn
++            assert hasattr(attn, 'forward_prepare_native')
++            attn.q_norm.cast_x_before_out_mul = True
++            attn.k_norm.cast_x_before_out_mul = True
++            attn.forward_prepare_native = MethodType(_prepare_qk_hf, attn)
++        print('QK_NORM_ACTIVE', len(self.model.layers), flush=True)
++
++
+ 
+     def forward(
+         self,

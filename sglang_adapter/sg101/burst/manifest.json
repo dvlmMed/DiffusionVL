@@ -1,0 +1,14 @@
+{
+  "base": "sglang 1.0.1 + DiffusionVL sg101",
+  "patch_sha256": "abd291e3712e63a3d344ec2cf065549037b803e6dac600933d3c831f0938eb50",
+  "files": {
+    "sglang/srt/dllm/algorithm/low_confidence.py": {
+      "base": "2535ecc3bc0903062c9f10cb0803ddbdecbb67a7c0932eb96f8efa1d395ed83e",
+      "new": "88c8dc2dd57f8b1525846ae17a350f48cdf6d652aa6279381b73b8baae67e3f5"
+    },
+    "sglang/srt/dllm/mixin/scheduler.py": {
+      "base": "7aab9952e930697bcd0aac9c38b36d725dff7577dec8e890fc7791e1d6d1a96a",
+      "new": "678baaeba0b80384d2aef16a387736459a46d5648624c72968312003d92d1e2b"
+    }
+  }
+}

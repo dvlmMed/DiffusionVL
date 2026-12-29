@@ -1,0 +1,8 @@
+# Accuracy-parity configuration for DiffusionVL-Qwen3VL MedEvalKit evaluation.
+# Matches HF `low_confidence_static` with steps == block_size (threshold 1.0 ->
+# one top-confidence token per denoise step), plus the equivalence-preserving
+# accelerations: block-causal canvas prefill (P1) and confirm-fuse (P2).
+block_size: 8
+threshold: 1.0
+prefill_canvas_tokens: 2048
+confirm_fuse: true

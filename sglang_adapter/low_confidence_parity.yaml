@@ -1,0 +1,7 @@
+# Matches DiffusionVL's `low_confidence_static` schedule with steps == block_size:
+# a threshold of 1.0 never fires, so each denoise step releases exactly the single
+# most confident masked position (the top1 fallback). Use this config when
+# comparing against the HF reference; the default 0.9 releases several positions
+# per step and is faster but not token-comparable.
+block_size: 8
+threshold: 1.0

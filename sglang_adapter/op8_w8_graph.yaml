@@ -1,0 +1,6 @@
+# 固定 8-token 解码宽度：保留 threshold 和 canvas，避免混宽回退。
+block_size: 8
+mode: threshold
+threshold: 0.9
+prefill_canvas_tokens: 1024
+confirm_fuse: false

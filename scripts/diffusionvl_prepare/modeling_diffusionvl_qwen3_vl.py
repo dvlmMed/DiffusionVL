@@ -940,9 +940,9 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         x_embeds = mask_embed.repeat(batch_size, total_length, 1)
         x_embeds[:, :prompt_len] = inputs_embeds.clone()
 
-        prompt_logits = self.lm_head(inputs_embeds)
-        prompt_ids_reconstructed = torch.argmax(prompt_logits, dim=-1)
-        x_ids[:, :prompt_len] = prompt_ids_reconstructed
+        # Number of decoder forwards (NFEs) actually executed by this call. Reset
+        # per generate() so callers can report tokens-per-NFE.
+        self._nfe = 0
 
         block_mask = torch.tril(torch.ones(num_blocks, num_blocks, device=device)).to(inputs_embeds.dtype)
         block_diffusion_mask_bool = block_mask.repeat_interleave(block_size, dim=0).repeat_interleave(block_size, dim=1).unsqueeze(0)
@@ -1022,6 +1022,16 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
         prefill_blocks = prompt_len // block_size
         prefill_length = prefill_blocks * block_size
 
+        # `x_ids` is only read back for the one block that straddles the
+        # prompt/generation boundary, so only the prompt positions in
+        # [prefill_length, prompt_len) need a reconstructed token id. Running
+        # lm_head over the whole prompt (which for Qwen3-VL is dominated by
+        # vision tokens) costs a [B, prompt_len, vocab] matmul whose output is
+        # discarded -- measurable on multi-thousand-token image prompts.
+        if prefill_length < prompt_len:
+            tail_embeds = inputs_embeds[:, prefill_length:prompt_len]
+            x_ids[:, prefill_length:prompt_len] = torch.argmax(self.lm_head(tail_embeds), dim=-1)
+
         # DeepStack for prefill.
         prefill_visual_pos_masks = None
         prefill_deepstack_embeds = None
@@ -1054,6 +1064,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
                 deepstack_visual_embeds=prefill_deepstack_embeds,
             )
             past_key_values = prefill_outputs.past_key_values
+            self._nfe += 1
 
         # Per-block DeepStack slices.
         block_deepstack = {}
@@ -1076,6 +1087,19 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
                     vis_cursor += n_vis
 
         num_transfer_tokens = self._get_num_transfer_tokens(block_size, steps)
+
+        remasking_strategy = kwargs.get("remasking_strategy", "low_confidence_static")
+        max_steps = steps
+        if remasking_strategy == "threshold":
+            confidence_threshold = float(kwargs.get("confidence_threshold", 0.9))
+            max_steps = int(kwargs.get("max_steps", block_size))
+            max_tokens_per_step = int(kwargs.get("max_tokens_per_step", block_size))
+            if not 0 <= confidence_threshold <= 1:
+                raise ValueError("confidence_threshold must be between 0 and 1")
+            if max_steps < 1 or max_tokens_per_step < 1:
+                raise ValueError("max_steps and max_tokens_per_step must be positive")
+        elif remasking_strategy == "low_confidence_dynamic":
+            confidence_threshold = kwargs.get("confidence_threshold", 0.85)
         eos_token_ids = self._normalize_eos_token_ids(kwargs.get("eos_token_id", 151645))
 
         for block_idx in range(prefill_blocks, num_blocks):
@@ -1093,7 +1117,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
 
             blk_vis_mask, blk_ds_embeds = block_deepstack.get(block_idx, (None, None))
 
-            for step in range(steps + 1):
+            for step in range(max_steps + 1):
                 is_mask = torch.all(torch.abs(cur_block_embeds - mask_embed) < 1e-5, dim=-1)
                 if not is_mask.any():
                     _ = self.model(
@@ -1106,6 +1130,7 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
                         visual_pos_masks=blk_vis_mask,
                         deepstack_visual_embeds=blk_ds_embeds,
                     )
+                    self._nfe += 1
                     break
 
                 outputs = self.model(
@@ -1118,13 +1143,15 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
                     visual_pos_masks=blk_vis_mask,
                     deepstack_visual_embeds=blk_ds_embeds,
                 )
+                self._nfe += 1
                 logits = self.lm_head(outputs[0]).float()
+                if remasking_strategy == "threshold":
+                    logits[..., mask_id] = -torch.inf
 
                 top_k = kwargs.get("top_k", 0)
                 top_p = kwargs.get("top_p", 1.0)
                 x0, x0_p = self._sample_tokens(logits, temperature=temperature, top_k=top_k, top_p=top_p)
-                remasking_strategy = kwargs.get("remasking_strategy", "low_confidence_static")
-                num_to_transfer = num_transfer_tokens[step].item()
+                num_to_transfer = num_transfer_tokens[min(step, steps)].item()
 
                 transfer_mask = torch.zeros_like(x0, dtype=torch.bool, device=device)
                 if remasking_strategy == "low_confidence_static":
@@ -1135,8 +1162,31 @@ class DiffusionVLQwen3VLForConditionalGeneration(DiffusionVLQwen3VLPreTrainedMod
                         if k > 0 and not torch.all(torch.isinf(confidence[j])):
                             _, idx = torch.topk(confidence[j], k)
                             transfer_mask[j, idx] = True
+                elif remasking_strategy == "threshold":
+                    # Fast-dLLM-style confidence gating: accept every masked
+                    # position whose marginal clears tau, and always accept the
+                    # single most confident one so the block cannot stall.
+                    confidence = torch.where(is_mask, x0_p, -torch.inf)
+                    last_round = step >= max_steps - 1
+                    for j in range(confidence.shape[0]):
+                        row = confidence[j]
+                        if not torch.isfinite(row).any():
+                            continue
+                        if last_round:
+                            # Out of budget: commit every remaining position so
+                            # no [MASK] token leaks into the output.
+                            transfer_mask[j] = is_mask[j]
+                            continue
+                        keep = row >= confidence_threshold
+                        num_keep = int(keep.sum().item())
+                        if num_keep == 0:
+                            keep[row.argmax()] = True
+                        elif num_keep > max_tokens_per_step:
+                            _, idx = torch.topk(row, max_tokens_per_step)
+                            keep = torch.zeros_like(keep)
+                            keep[idx] = True
+                        transfer_mask[j] = keep
                 elif remasking_strategy == "low_confidence_dynamic":
-                    confidence_threshold = kwargs.get("confidence_threshold", 0.85)
                     confidence = torch.where(is_mask, x0_p, -torch.inf)
                     for j in range(confidence.shape[0]):
                         high_conf_mask = confidence[j] > confidence_threshold

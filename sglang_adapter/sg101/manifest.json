@@ -1,0 +1,56 @@
+{
+  "wheel": "sglang-1.0.1-cp311-cp311-manylinux_2_34_x86_64.whl",
+  "sha256": "c466be135c27d0366d0f9ccc00ba4a6e6cd01b0edfe7e43a1e1955cf5c1da0f0",
+  "base_files": 6038,
+  "files": {
+    "sglang/srt/dllm/algorithm/low_confidence.py": {
+      "base": "ed67bed6dfa37aadd8fe264d8c50a0242c96490b53f8869252c6b46ef038e502",
+      "new": "2535ecc3bc0903062c9f10cb0803ddbdecbb67a7c0932eb96f8efa1d395ed83e"
+    },
+    "sglang/srt/dllm/config.py": {
+      "base": "0fb85c60474e756e481a8c9d8a2eccca2420bf86e7bec321b1a95983c18d7fc1",
+      "new": "3ba6d444bee75f9685eccf3e04fcce91a1f0e7c5db9e2cede3ba44943921120f"
+    },
+    "sglang/srt/dllm/mixin/req.py": {
+      "base": "0fb60329f0a69249a63154aecd3c58d5603925d03da293f03bc5912f4513b4b2",
+      "new": "1ac4f229e1b82e031dcb9ab45ff19e45d6907cc551b8462ac63e617961305b98"
+    },
+    "sglang/srt/dllm/mixin/scheduler.py": {
+      "base": "9b0711cc4e698c525186edc6feefad8b573ab561bf11ce6661e382a776a22f45",
+      "new": "7aab9952e930697bcd0aac9c38b36d725dff7577dec8e890fc7791e1d6d1a96a"
+    },
+    "sglang/srt/dllm/prefill_canvas.py": {
+      "base": null,
+      "new": "5d79bf1c30f2ea95039a4fe989d1cfbacafa91df08158d87dce9d22410d077c2"
+    },
+    "sglang/srt/layers/attention/triton_backend.py": {
+      "base": "bd57a7881eb4171e799df715b4b84bf62319bc396126ea894f0797f7c4400240",
+      "new": "2298b59d07336d38b119d3003e4001dfabfda39bfd88e8fb8828dd3872bd631a"
+    },
+    "sglang/srt/managers/scheduler_components/prefill_admission.py": {
+      "base": "fe52f8b92ba5c2abcf0e94e523c8ac2621dfb95c30ded91476697c7076371e0a",
+      "new": "158e838f30568d27685904fb823c19da89c7e12806867a07dddd074e8f67f00b"
+    },
+    "sglang/srt/mem_cache/allocation.py": {
+      "base": "c15c9d78fac76382d697e850e7caa0b082b20e32c19f65dd554472699957f0eb",
+      "new": "1e6b6521bbd5e5f4c0d58ef141f44cbbe70822b6115c7c9eae1a2fd3b34a19f1"
+    },
+    "sglang/srt/model_executor/forward_batch_info.py": {
+      "base": "d1c43a98d68c23ba6f687726568dfe76c218101418ee3a35013aa8eedfc206ac",
+      "new": "5e5c4c00aac45eefb8d65826b0a4bb16fab7a10a1e7d5e2a4b21c4852a548f95"
+    },
+    "sglang/srt/model_executor/model_runner.py": {
+      "base": "e14af0ef9444451a0a4ec02fb8bdc045d8428e2eccd7f26ce4d49ffb4202e175",
+      "new": "09873aaebfacc5057779639d572c5d5febdb801dbba3889a3408a8a01901f487"
+    },
+    "sglang/srt/model_executor/runner/base_runner.py": {
+      "base": "20322bb7789e7944feda4020e5df042bca7d3d7338c4f9377f154bd54f71e1c0",
+      "new": "db59ea4d4544d07a5cc76bf6424871c058a7315276d9f37c9f27b28f780df33e"
+    },
+    "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py": {
+      "base": "39f73ae29e937ed89206f832435ffd68be4d330a2382c2a22dd0ec6bf454b8c4",
+      "new": "ce2d9e2741c7b45c04b254e923c2ff3ad34bcf1065c8537dd1b2d27c369d54b7"
+    }
+  },
+  "patch_sha256": "a226bbe45dffab8495c1c22362d47e4b6d41df19dc4713d28ac3ed8c7f63c44a"
+}

@@ -1,0 +1,64 @@
+--- a/sglang/srt/dllm/algorithm/low_confidence.py
++++ b/sglang/srt/dllm/algorithm/low_confidence.py
+@@ -173,8 +173,61 @@
+                 and forward_batch.input_ids.numel() == forward_batch.batch_size * 8
+                 and forward_batch.forward_mode.is_dllm_extend()
+                 and (algo_states is None or all(s is None for s in algo_states))):
++            if (self._dvl_steps == 9 and self.threshold == 1.0
++                    and os.environ.get('DVLM_STRICT9') == '1'):
++                return self._strict9_fdfo(model_runner, forward_batch)
+             return self._burst_fdfo(model_runner, forward_batch)
+         return super().run(model_runner, forward_batch, algo_states)
++
++    def _strict9_fdfo(self, model_runner, forward_batch):
++        # One entire block per dispatch. As in HF Ragged, a prediction of
++        # mask_id is a filled position; token identity is not pending state.
++        n, width = forward_batch.batch_size, self.block_size
++        ids = forward_batch.input_ids.view(n, width)
++        pending = self._mask_index(forward_batch)
++        states = [None] * n
++        cols = torch.arange(width, device=ids.device).expand(n, -1)
++        rows = torch.arange(n, device=ids.device)[:, None] * width
++        for left in range(width, 0, -1):
++            self.prepare_inputs(model_runner, forward_batch, states)
++            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++            logits = out.logits_output.full_logits
++            vocab = logits.shape[-1]
++            if not hasattr(self, '_strict9_logged'):
++                self._strict9_logged = True
++                print('STRICT9_ACTIVE', logits.dtype, vocab, flush=True)
++            # A row has <= left unresolved positions. Stable ascending column
++            # order is essential for argmax ties. Keep the GPU shapes static,
++            # including for fully resolved and partially prompted rows.
++            if left <= 4:
++                pos = (cols + (~pending).long() * width).argsort(1)[:, :left]
++                logits = logits.view(n * width, vocab).index_select(
++                    0, (rows + pos).flatten()).view(n, left, vocab)
++                live = pending.gather(1, pos)
++            else:
++                logits = logits.view(n, width, vocab)
++                pos, live = cols, pending
++            pred = logits.argmax(-1)
++            if left == 1:
++                chosen, token = pos, pred
++            else:
++                confidence = logits.float().softmax(-1).gather(
++                    -1, pred.unsqueeze(-1)).squeeze(-1)
++                best = confidence.masked_fill(~live, -float('inf')).argmax(
++                    1, keepdim=True)
++                chosen, token = pos.gather(1, best), pred.gather(1, best)
++            fill = pending & (cols == chosen)
++            ids.copy_(torch.where(fill, token, ids))
++            pending = pending & ~fill
++            del logits, out
++        # Never omit the post-update KV forward. No vocabulary scan is needed
++        # for confirmation; check the explicit pending state at the one D2H.
++        self.prepare_inputs(model_runner, forward_batch, states)
++        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++        packed = torch.cat((ids, pending.any(1, keepdim=True).to(ids.dtype)), 1).tolist()
++        if any(row.pop() for row in packed):
++            raise RuntimeError('Unresolved position after eight strict selections')
++        return out.logits_output, packed, [width] * n, states, out.can_run_graph
+ 
+     def _burst_fdfo(self, model_runner, forward_batch):
+         # Only re-evaluate the current 8-token block. Positions, KV slots and

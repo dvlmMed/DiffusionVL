@@ -1,0 +1,39 @@
+--- a/sglang_adapter/openpangu_vl.py
++++ b/sglang_adapter/openpangu_vl.py
+@@ -411,6 +411,8 @@
+             self.lm_head = PPMissingLayer()
+ 
+         self.logits_processor = LogitsProcessor(text_config, return_full_logits=True)
++        self._op_sparse = _os.environ.get('DVLM_OP_HEAD9') == '1'
++
+         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
+         self.capture_aux_hidden_states = False
+         self.is_mrope_enabled = True
+@@ -464,6 +466,16 @@
+             self._require_vision()
+         return pad_mm_tokens(input_ids, mm_inputs)
+ 
++    def op_project(self, hidden):
++        lp = self.logits_processor
++        if (lp.do_tensor_parallel_all_gather or lp.do_tensor_parallel_all_gather_dp_attn
++                or lp.final_logit_softcapping or lp.logit_scale not in (None, 1.0)
++                or self.pp_group.world_size != 1 or self.lm_head.weight.dtype != torch.bfloat16
++                or hidden.dtype != torch.bfloat16):
++            raise RuntimeError('Only plain single-GPU BF16 OpenPangu supported')
++        scores = lp._compute_lm_head(hidden, self.lm_head, None)
++        return lp._mask_invalid_vocab_columns(scores[:, :lp.vocab_size].float())
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -496,6 +508,10 @@
+ 
+         if get_embedding:
+             return self.pooler(hidden_states, forward_batch)
++        if self._op_sparse and forward_batch.forward_mode.is_dllm_extend():
++            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
++            return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden_states)
++
+ 
+         import os
+ 

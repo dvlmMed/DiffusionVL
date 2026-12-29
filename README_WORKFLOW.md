@@ -126,14 +126,13 @@ python scripts/diffusionvl_prepare/convert_openpanguvl_to_diffusionvl.py \
 ]
 ```
 
-### 2.2 内置视觉塔系列(QwenVL / Qwen3-VL / Qwen3.5):一步微调
+### 2.2 内置视觉塔系列(QwenVL / Qwen3-VL):一步微调
 
 ```bash
 cd train
 # 先编辑脚本头部的 TODO:PRETRAINED_CHECKPOINT / DATA_PATH / IMAGE_FOLDER / OUTPUT_DIR
 bash scripts/diffusionvl_qwenvl_finetune.sh      <num_node> <gpu_num> <run_name> [block_size]
 bash scripts/diffusionvl_qwen3vl_finetune.sh     <num_node> <gpu_num> <run_name> [block_size]
-bash scripts/diffusionvl_qwen3_5_finetune.sh     <num_node> <gpu_num> <run_name> [block_size]
 # OpenPangu-VL:脚本内路径指向 OpenPangu-VL-7B-AR2Diffusion,GPU_NUM 默认 4
 bash scripts/diffusionvl_openpanguvl_finetune_dvlm_distill_20k.sh <num_node> <gpu_num> <run_name> [block_size] [epochs]
 # 例:单机 8 卡,block size 8

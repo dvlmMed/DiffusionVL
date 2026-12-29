@@ -1,0 +1,9 @@
+# 最新 OpenPangu-VL（combined224k ep3，block=8）精度对齐的加速配置：
+# threshold 模式只多提交置信度 > 0.9 的位置，否则回退 top-1，保持与 HF
+# low_confidence_static 接近的轨迹与准确率；hello 256t 前向 107 次
+# （parity 约 256 次）；四数据集全量 26138/42694（HF ragged 26134/42694，+0.01pp，p=0.960）。
+block_size: 8
+mode: threshold
+threshold: 0.9
+prefill_canvas_tokens: 1024
+confirm_fuse: true

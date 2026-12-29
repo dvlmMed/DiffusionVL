@@ -1,0 +1,5 @@
+# openPangu-VL BD3-LM: trained with block size 4 and mask id [unused21]=46014.
+# 0.9 lets several positions per step be released (faster, not token-comparable
+# with HF's static top-k schedule).
+block_size: 4
+threshold: 0.9

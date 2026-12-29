@@ -1,0 +1,103 @@
+--- a/diffusionvl_sglang_adapter.py
++++ b/diffusionvl_sglang_adapter.py
+@@ -132,19 +132,22 @@
+             add_generation_prompt=True,
+         )["text"]
+ 
+-    def _write_images(self, images):
+-        paths = []
+-        for image in images:
+-            name = f"{os.getpid()}_{next(self._tmp_counter)}.png"
+-            path = os.path.join(self._tmp_dir, name)
+-            image.save(path, format="PNG")
+-            paths.append(path)
+-        return paths
+-
+     def _prepare_request(self, messages):
+         formatted_messages, images = self._format_messages(messages)
+         text = self._build_text(formatted_messages)
+-        image_paths = self._write_images(images)
++        return self._encode_request(text, images)
++
++    def _encode_request(self, text, images):
++        image_paths = []
++        try:
++            for image in images:
++                name = f"{os.getpid()}_{next(self._tmp_counter)}.png"
++                path = os.path.join(self._tmp_dir, name)
++                image_paths.append(path)
++                image.save(path, format="PNG", compress_level=1)
++        except BaseException:
++            self._cleanup(image_paths)
++            raise
+         sampling_params = {
+             "max_new_tokens": self.max_new_tokens,
+             "temperature": self.temperature,
+@@ -192,35 +195,48 @@
+             generated_ids, skip_special_tokens=True
+         ).strip()
+ 
++    @staticmethod
++    def _cleanup(paths):
++        for path in paths:
++            try:
++                os.unlink(path)
++            except FileNotFoundError:
++                pass
++
++    def _encode_and_post(self, text, images):
++        payload, paths = self._encode_request(text, images)
++        try:
++            return self._post(payload)
++        finally:
++            self._cleanup(paths)
++
+     def generate_outputs(self, messages_list):
+-        if not messages_list:
+-            return []
+-        payloads = []
+-        image_path_lists = []
+-        for messages in messages_list:
+-            payload, image_paths = self._prepare_request(messages)
+-            payloads.append(payload)
+-            image_path_lists.append(image_paths)
+-        futures = [self._executor.submit(self._post, p) for p in payloads]
++        # Keep the tokenizer on the caller thread. Each worker owns its files
++        # until all HTTP retries end. Bound queued RGB buffers, not text IDs.
++        from concurrent.futures import wait
++        capacity = threading.BoundedSemaphore(self.concurrency + 4)
++        futures = []
+         responses = []
+         try:
+-            for future, image_paths in zip(futures, image_path_lists):
++            for messages in messages_list:
++                capacity.acquire()
++                formatted, images = self._format_messages(messages)
++                text = self._build_text(formatted)
++                f = self._executor.submit(self._encode_and_post, text, images)
++                f.add_done_callback(lambda _: capacity.release())
++                futures.append(f)
++            for future in futures:
+                 body = future.result()
+                 ids = body.get("output_ids")
+                 if ids is None:
+                     ids = body.get("meta_info", {}).get("output_ids")
+                 if ids is None:
+-                    raise RuntimeError(
+-                        f"SGLang response has no output_ids: {str(body)[:300]}"
+-                    )
++                    raise RuntimeError(f"SGLang response has no output_ids: {str(body)[:300]}")
+                 responses.append(self._clip_and_decode(ids))
+         finally:
+-            for paths in image_path_lists:
+-                for path in paths:
+-                    try:
+-                        os.unlink(path)
+-                    except OSError:
+-                        pass
++            for f in futures:
++                f.cancel()
++            wait(futures)
+         return responses
+ 
+     def generate_output(self, messages):

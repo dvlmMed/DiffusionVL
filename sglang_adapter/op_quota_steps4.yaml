@@ -1,0 +1,5 @@
+# Equivalence config for OpenPangu-VL: quota steps == block_size (4) must
+# reproduce the threshold=1.0 trajectory exactly.
+block_size: 4
+mode: quota
+steps: 4

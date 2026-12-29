@@ -1,0 +1,5 @@
+# Quota commit policy for OpenPangu-VL (BD3-LM, block=4).
+# Commits 2 positions per denoise step => 2 forwards per block.
+block_size: 4
+mode: quota
+steps: 2

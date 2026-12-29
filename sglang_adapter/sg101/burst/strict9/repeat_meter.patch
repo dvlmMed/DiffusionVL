@@ -1,0 +1,30 @@
+--- a/sglang/srt/dllm/algorithm/low_confidence.py
++++ b/sglang/srt/dllm/algorithm/low_confidence.py
+@@ -182,6 +182,7 @@
+         n, width = forward_batch.batch_size, self.block_size
+         ids = forward_batch.input_ids.view(n, width)
+         states = [None] * n
++        prior = []
+         for i in range(self._dvl_steps):
+             self.prepare_inputs(model_runner, forward_batch, states)
+             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+@@ -192,11 +193,18 @@
+             done = self._step_blocks(ids, logits.view(n, width, logits.shape[-1]),
+                                      mask, states, device_done=True)
+             if i + 1 < self._dvl_steps:
++                prior.append(done[:, None].to(ids.dtype))
+                 del logits, out
+         # One host transfer per burst. Finished rows have no mutable positions;
+         # repeating their confirm forward rewrites, but never extends, their KV.
+-        packed = torch.cat((ids, done.to(ids.dtype)[:, None]), dim=1).tolist()
++        # An already confirmed row needs no later forwards in this burst.
++        # Reuse the existing host transfer and count prior confirmations only.
++        packed = torch.cat((ids, *prior, done.to(ids.dtype)[:, None]), dim=1).tolist()
+         accepted = [width if row.pop() else 0 for row in packed]
++        repeated = sum(sum(row[width:]) for row in packed)
++        for row in packed:
++            del row[width:]
++        print('REPEAT_FDFO', n, self._dvl_steps, repeated, sum(accepted) // width, flush=True)
+         return out.logits_output, packed, accepted, states, out.can_run_graph
+ 
+     def _mask_index(self, forward_batch: ForwardBatch) -> torch.Tensor:

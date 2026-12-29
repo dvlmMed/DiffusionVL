@@ -1,0 +1,5 @@
+# Matches DiffusionVL's `low_confidence_static` schedule with steps == block_size
+# on openPangu (block 4): threshold 1.0 never fires, so each step releases the
+# single most confident masked position — the HF reference schedule.
+block_size: 4
+threshold: 1.0

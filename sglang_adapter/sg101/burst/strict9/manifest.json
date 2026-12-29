@@ -1,0 +1,6 @@
+{
+  "file": "sglang/srt/dllm/algorithm/low_confidence.py",
+  "base": "88c8dc2dd57f8b1525846ae17a350f48cdf6d652aa6279381b73b8baae67e3f5",
+  "new": "b0df65738a8773ad417b3e4e775f1b7a56791103f64c1c469955611d6ae722d3",
+  "patch": "4fcfacd6254d12c8f4a573c8b3b4d444984fd5aef98f8251688c74bcde4c5615"
+}

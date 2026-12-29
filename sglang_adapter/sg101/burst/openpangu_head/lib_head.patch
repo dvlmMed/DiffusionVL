@@ -1,0 +1,70 @@
+--- a/sglang/srt/dllm/algorithm/low_confidence.py
++++ b/sglang/srt/dllm/algorithm/low_confidence.py
+@@ -173,8 +173,67 @@
+                 and forward_batch.input_ids.numel() == forward_batch.batch_size * 8
+                 and forward_batch.forward_mode.is_dllm_extend()
+                 and (algo_states is None or all(s is None for s in algo_states))):
++            if os.environ.get('DVLM_OP_HEAD9') == '1':
++                if self._dvl_steps != 9 or self.threshold not in (0.9, 1.0):
++                    raise RuntimeError('Unsupported head9 configuration')
++                return self._op_head9(model_runner, forward_batch)
+             return self._burst_fdfo(model_runner, forward_batch)
+         return super().run(model_runner, forward_batch, algo_states)
++
++    def _op_head9(self, model_runner, forward_batch):
++        # One fixed block per scheduler dispatch. The decode graph returns
++        # the final hidden states, never a full-vocabulary tensor.
++        model = model_runner.model
++        if not getattr(model, '_op_sparse', False):
++            raise RuntimeError('OpenPangu private model overlay missing')
++        n, width = forward_batch.batch_size, self.block_size
++        ids = forward_batch.input_ids.view(n, width)
++        states = [None] * n
++        pending = self._mask_index(forward_batch)
++        cols = torch.arange(width, device=ids.device).expand(n, -1)
++        rows = torch.arange(n, device=ids.device)[:, None] * width
++        literal = torch.zeros_like(pending)
++        for left in range(width, 0, -1):
++            self.prepare_inputs(model_runner, forward_batch, states)
++            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++            h = out.logits_output.hidden_states
++            if h is None or h.ndim != 2 or h.shape[0] != n * width:
++                raise RuntimeError('Unexpected graph hidden state shape')
++            # After i selections there are at most 8-i live positions per
++            # row. Order by column within live/inactive groups for tie breaks.
++            if left == width:
++                pos, live = cols, pending
++            else:
++                pos = (cols + (~pending).long() * width).argsort(1)[:, :left]
++                live = pending.gather(1, pos)
++                h = h.index_select(0, (rows + pos).flatten())
++            z = model.op_project(h).view(n, left, -1)
++            if not hasattr(self, '_op_log'):
++                print('OP_HEAD9_ACTIVE', self.threshold, z.dtype, z.shape[-1], flush=True)
++                self._op_log = True
++            pred = z.argmax(-1)
++            if left == 1:
++                sel = live
++            else:
++                conf = z.softmax(-1).gather(-1, pred.unsqueeze(-1)).squeeze(-1)
++                conf.masked_fill_(~live, -float('inf'))
++                best = conf.argmax(1, keepdim=True)
++                sel = live & (cols[:, :left] == best)
++                if self.threshold < 1.0:
++                    sel |= live & (conf > self.threshold)
++            chosen = torch.where(sel, pred, ids.gather(1, pos)).to(ids.dtype)
++            ids.scatter_(1, pos, chosen)
++            literal.scatter_(1, pos, literal.gather(1, pos) | (sel & (pred == self.mask_id)))
++            pending.scatter_(1, pos, live & ~sel)
++            del out, h, z
++        # One last full transformer pass is mandatory to commit the final KV.
++        self.prepare_inputs(model_runner, forward_batch, states)
++        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++        flags = torch.stack((pending.any(1), literal.any(1)), dim=1).to(ids.dtype)
++        packed = torch.cat((ids, flags), dim=1).tolist()
++        if any(row[-2] or row[-1] for row in packed):
++            raise RuntimeError('Unresolved position or generated mask: stop for parity review')
++        return out.logits_output, [row[:width] for row in packed], [width] * n, states, out.can_run_graph
+ 
+     def _burst_fdfo(self, model_runner, forward_batch):
+         # Only re-evaluate the current 8-token block. Positions, KV slots and

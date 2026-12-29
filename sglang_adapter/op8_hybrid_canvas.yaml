@@ -1,0 +1,12 @@
+# Hybrid commit policy for the newest OpenPangu-VL (combined224k ep3,
+# BD3-LM, bd3lm_block_size=8) plus canvas prefill (P1) and confirm-fuse (P2).
+# block_size 8 matches the checkpoint's training config; steps 4 gives the
+# same 2 tokens/step quota floor as the old block-4 steps-2 config.
+# WARNING: quota floor harms accuracy on MedEvalKit (SLAKE -2.67pp, p=0.0002);
+# use op8_threshold_canvas.yaml for accuracy-aligned serving (REPORT.md §3.4).
+block_size: 8
+mode: hybrid
+threshold: 0.9
+steps: 4
+prefill_canvas_tokens: 1024
+confirm_fuse: true

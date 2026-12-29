@@ -1,0 +1,23 @@
+--- a/sglang/srt/managers/scheduler_components/prefill_admission.py
++++ b/sglang/srt/managers/scheduler_components/prefill_admission.py
+@@ -781,6 +781,20 @@
+             and req.is_dllm_prefill()
+         ):
+             _rem_tokens = min(_rem_tokens, self.dllm_block_size)
++        # 保持普通 FDFO 解码窗口恰好一个完整块。不能让预算回退把提示尾部和整块掩码一起送入预填充。
++        if (req is not None and not req.is_dllm_prefill()
++                and not self.dllm_config.requires_separate_context_encoding
++                and self.dllm_config.first_done_first_out_mode
++                and not self.dllm_config.confirm_fuse):
++            width = self.dllm_block_size
++            if _rem_tokens < width:
++                if not getattr(self, '_dvl_block_guard_logged', False):
++                    print('DVLM_BLOCK_GUARD', _rem_tokens, self.rem_dllm_tokens, len(self.can_run_list), flush=True)
++                    self._dvl_block_guard_logged = True
++                # 暂缓不足一整个块的请求；已有批次可以先执行。保留原有负预算回退，但仍受块宽限制。
++                if _rem_tokens > 0 or self.rem_dllm_tokens < width:
++                    return 0
++            return width
+         if _rem_tokens <= 0:
+             _rem_tokens = self.rem_dllm_tokens
+ 

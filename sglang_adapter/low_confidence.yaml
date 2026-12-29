@@ -1,0 +1,4 @@
+# BD3-LM was trained at block size 8; the threshold is the Fast-dLLM default.
+# Raise it toward 1.0 to trade speed for stricter per-step acceptance.
+block_size: 8
+threshold: 0.9

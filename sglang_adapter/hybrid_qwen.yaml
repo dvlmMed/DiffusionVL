@@ -1,0 +1,7 @@
+# Hybrid commit policy for Qwen3-VL (BD3-LM, block=8): commit everything above
+# the confidence threshold (as before) and guarantee the quota floor so a flat
+# distribution cannot stall at one token per step.
+block_size: 8
+mode: hybrid
+threshold: 0.9
+steps: 3

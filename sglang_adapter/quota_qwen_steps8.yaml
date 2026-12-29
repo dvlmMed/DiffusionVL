@@ -1,0 +1,5 @@
+# Equivalence config for Qwen3-VL: quota with steps == block_size must produce
+# exactly the same token trajectory as threshold=1.0.
+block_size: 8
+mode: quota
+steps: 8

@@ -1,0 +1,12 @@
+# Hybrid commit policy for OpenPangu-VL (BD3-LM, block=4) plus the
+# block-causal canvas prefill (P1): whole prompt blocks are encoded in
+# 1024-token extends instead of one 4-token forward per block. Keep
+# prefill_canvas_tokens: 0 in op_hybrid.yaml to reproduce the baseline.
+block_size: 4
+mode: hybrid
+threshold: 0.9
+steps: 2
+prefill_canvas_tokens: 1024
+# P2 confirm-fuse: fold each block's confirm forward into the next block's
+# first denoise step (one 2*block_size block-causal extend per block boundary).
+confirm_fuse: true

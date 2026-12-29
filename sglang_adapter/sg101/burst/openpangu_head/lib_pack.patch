@@ -1,0 +1,81 @@
+--- a/sglang/srt/dllm/algorithm/low_confidence.py
++++ b/sglang/srt/dllm/algorithm/low_confidence.py
+@@ -168,6 +168,13 @@
+             self._attach_canvas_mask(model_runner, forward_batch)
+             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+             return out.logits_output, None, None, algo_states, out.can_run_graph
++        if os.environ.get('DVLM_OP_PACK') == '1':
++            if not (self._dvl_steps in (2, 3, 6, 9) and self.fdfo and self.mode == 'threshold'
++                    and self.block_size == 8 and not _DEBUG_COMMIT
++                    and forward_batch.input_ids.numel() == forward_batch.batch_size * 8
++                    and forward_batch.forward_mode.is_dllm_extend()):
++                raise RuntimeError('Unsupported packed OpenPangu batch')
++            return self._op_packed(model_runner, forward_batch, algo_states)
+         if (self._dvl_steps > 1 and self.fdfo and self.mode == 'threshold'
+                 and self.block_size == 8 and not _DEBUG_COMMIT
+                 and forward_batch.input_ids.numel() == forward_batch.batch_size * 8
+@@ -175,6 +182,64 @@
+                 and (algo_states is None or all(s is None for s in algo_states))):
+             return self._burst_fdfo(model_runner, forward_batch)
+         return super().run(model_runner, forward_batch, algo_states)
++
++    def _op_packed(self, model_runner, forward_batch, states):
++        # A request carries only a host-side upper bound computed from IDs
++        # already returned in the previous dispatch. No per-step GPU sync.
++        n, w = forward_batch.batch_size, self.block_size
++        m = model_runner.model
++        if not getattr(m, '_op_sparse', False):
++            raise RuntimeError('OpenPangu projection overlay missing')
++        limits = [w if c is None else c for c in (states or [None] * n)]
++        if len(limits) != n or not all(type(c) is int and 0 <= c <= w for c in limits):
++            raise RuntimeError('Invalid pending count')
++        ids = forward_batch.input_ids.view(n, w)
++        pending = self._mask_index(forward_batch)
++        invalid = torch.zeros(n, device=ids.device, dtype=torch.bool)
++        cols = torch.arange(w, device=ids.device)[None, :]
++        executed = min(self._dvl_steps, max(limits) + 1)
++        projected = 0
++        for i in range(executed):
++            self.prepare_inputs(model_runner, forward_batch, states)
++            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
++            done = ~pending.any(1)
++            h = out.logits_output.hidden_states
++            if h is None or h.ndim != 2 or h.shape[0] != n * w:
++                raise RuntimeError('Unexpected hidden state shape')
++            # At least one position per live row resolves per tick. Bucket
++            # projected rows for GEMM; any spare rows are excluded below.
++            cap = sum(max(0, c - i) for c in limits)
++            cap = min(n * w, (cap + 31) // 32 * 32)
++            if not cap:
++                invalid |= ~done
++                break
++            projected += cap
++            if cap < n * w:
++                invalid |= pending.sum() > cap
++                index = pending.flatten().to(torch.int32).argsort(descending=True)[:cap]
++                h = h.index_select(0, index)
++            z = m.op_project(h)
++            x = z.argmax(-1)
++            prob = z.softmax(-1).gather(1, x[:, None]).flatten()
++            if cap < n * w:
++                x = x.new_zeros(n * w).scatter_(0, index, x)
++                prob = prob.new_full((n * w,), -float('inf')).scatter_(0, index, prob)
++            conf = prob.view(n, w).masked_fill_(~pending, -float('inf'))
++            high = conf > self.threshold
++            best = conf.argmax(1, keepdim=True)
++            sel = pending & torch.where(high.any(1, keepdim=True), high, cols == best)
++            pred = x.view(n, w)
++            invalid |= (sel & (pred == self.mask_id)).any(1)
++            ids.copy_(torch.where(sel, pred, ids))
++            pending &= ~sel
++            del h, z
++        packed = torch.cat((ids, done[:, None].to(ids.dtype), invalid[:, None].to(ids.dtype)), 1).tolist()
++        if any(row.pop() for row in packed):
++            raise RuntimeError('Projection budget violated or mask token predicted')
++        accepted = [w if row.pop() else 0 for row in packed]
++        counts = [None if ok else row.count(self.mask_id) for row, ok in zip(packed, accepted)]
++        print('OP_PACK', self.threshold, projected, n * w * executed, flush=True)
++        return out.logits_output, packed, accepted, counts, out.can_run_graph
+ 
+     def _burst_fdfo(self, model_runner, forward_batch):
+         # Only re-evaluate the current 8-token block. Positions, KV slots and

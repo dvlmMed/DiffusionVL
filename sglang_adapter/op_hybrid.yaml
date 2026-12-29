@@ -1,0 +1,7 @@
+# Hybrid commit policy for OpenPangu-VL (BD3-LM, block=4): threshold 0.9 rarely
+# fires on this checkpoint, so the quota floor (2 positions per step) does the
+# work; confident positions above the threshold can still commit earlier.
+block_size: 4
+mode: hybrid
+threshold: 0.9
+steps: 2

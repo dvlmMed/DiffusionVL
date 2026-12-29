@@ -1,0 +1,7 @@
+# Parity schedule for the newest OpenPangu-VL (combined224k ep3):
+# threshold 1.0 commits the single most confident masked position per step,
+# equivalent to HF's low_confidence_static with diffusion_steps == block_size (8).
+block_size: 8
+threshold: 1.0
+prefill_canvas_tokens: 1024
+confirm_fuse: true

@@ -1,0 +1,7 @@
+# Quota commit policy for Qwen3-VL (BD3-LM, block=8).
+# LLaDA-style schedule: a block that starts with m0 masks gets `steps` denoise
+# steps, committing m0//steps (+1 for the first m0%steps steps) top-confidence
+# positions each step. steps == block_size reproduces threshold=1.0 exactly.
+block_size: 8
+mode: quota
+steps: 3

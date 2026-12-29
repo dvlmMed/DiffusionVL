@@ -1,0 +1,23 @@
+--- a/sglang_adapter/diffusionvl_qwen3_vl.py
++++ b/sglang_adapter/diffusionvl_qwen3_vl.py
+@@ -55,6 +55,20 @@
+         # The dLLM runner reads the whole block's logits each denoise step, so
+         # the head must not collapse them to next-token logits.
+         self.logits_processor = LogitsProcessor(self.config, return_full_logits=True)
++        # HF Qwen3VLTextRMSNorm rounds the normalized activation before weight
++        # multiplication. Isolate residual-stream norms; leave fused QK alone.
++        norms = [self.model.norm]
++        for layer in self.model.layers:
++            norms.extend((layer.input_layernorm, layer.post_attention_layernorm))
++        changed = 0
++        for norm in norms:
++            if not norm.cast_x_before_out_mul:
++                norm.cast_x_before_out_mul = True
++                changed += 1
++        if not changed:
++            raise RuntimeError('No residual RMSNorm toggled')
++        print('ROUND_NORM_ACTIVE', changed, len(norms), flush=True)
++
+ 
+     def forward(
+         self,
