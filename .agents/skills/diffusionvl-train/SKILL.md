@@ -1,15 +1,10 @@
 ---
 name: diffusionvl-train
 description: >-
-  Convert Qwen3-VL checkpoints (e.g. ms-swift SFT outputs) or OpenPangu-VL-7B to the
-  AR2Diffusion / DiffusionVL format, prepare finetune scripts, and launch AR2Diffusion
-  training on this machine (Qwen3-VL: 8-GPU in tmux; OpenPangu-VL: 4-GPU, including the
-  convert → train → package → self-contained inference chain and how to run it on GPUs
-  shared with another job). Use whenever the user mentions AR2Diffusion, DiffusionVL,
-  OpenPangu / 盘古 VL, converting a checkpoint for diffusion training, dvlm/distill
-  finetuning, packaging a trained checkpoint for inference, smoke-testing the train/infer
-  chain, or asks to "拉起/启动训练" for the medical VLM training pipeline — even if they
-  only give a checkpoint path.
+  Convert and fine-tune Qwen3-VL or OpenPangu-VL with AR2Diffusion/BD3-LM,
+  package trained checkpoints, and run or benchmark DiffusionVL inference
+  and evaluation. Use for DiffusionVL training launches, Hugging Face or
+  SGLang inference, and MedEvalKit throughput or accuracy comparisons.
 ---
 
 # DiffusionVL / AR2Diffusion training pipeline
@@ -21,9 +16,36 @@ at the end; read it instead of Steps 1-4 when the checkpoint is OpenPangu.
 
 Qwen3-VL flow: **ms-swift Qwen3-VL checkpoint → AR2Diffusion base ckpt → finetune script → tmux 8-GPU training → verification**.
 
+## 当前训推测速度策略（截至 2026-12-30）
+
+以下数据来自本地 L20X 实测。选择方案前先确认目标是单条延迟、离线热态吞吐，还是包含启动和评分的全流程耗时。对比时固定模型权重、题单、物理 GPU、图像尺寸、EOS 和生成上限，并逐数据集记录得分。
+
+### 训练
+
+| 模型 | 实测采用的配置 | 参考速度 |
+|---|---|---|
+| Qwen3-VL | 8 卡，`PER_DEVICE_BS=4 GRAD_ACCUM=1 GRAD_CKPT=True`，BF16、ZeRO-2、扩散块 8。使用 PyTorch 2.10 或已验证的更新版本 | 20,080 条蒸馏数据的参考跑约 1.9 秒/优化步。先检查实际 PyTorch 版本，避免 2.9.x 的 BF16 Conv3d 慢路径 |
+| OpenPangu-VL | 4 卡，`PER_DEVICE_BS=4 GRAD_ACCUM=2 GRAD_CKPT=True`，BF16、ZeRO-2、扩散块 8 | 1,024 条实测样本上 6.34 秒/优化步，对照每卡 8 条为 7.26 秒/步。共享卡若显存不足，参考每卡 1 条、累积 8 步的配置 |
+
+以上优化步时间对应各自数据和全局 batch 32。启动入口见下文的 Qwen3-VL 步骤和 [OpenPangu-VL 训练章节](#openpangu-vl-convert--train--package--infer)。
+
+### 推理
+
+- 打包后先用 [单图 HF 推理](../../../infer_self_contained.py) 做正确性检查。已有 HF 批量流程可用 [按融合后 prompt 长度分桶的推理](../../../infer_self_contained_parallel.py)，以保持同批样本的块对齐。
+- 单条短图请求、接受改变解码策略时，可用 [SGLang 基准报告](../../../sglang_adapter/REPORT.md) §2.3 的配置做速度预试。Qwen3-VL 的 `hybrid_qwen.yaml`（阈值 0.9、quota 3 步）在该报告的 256-token 固定长度探针为 129 tok/s。OpenPangu 的同表探针中 HF static 2 步为 83.4 tok/s，SGLang hybrid 为 55.8 tok/s。固定长度探针与正常 EOS、真实回答或大图场景应各自计时。OpenPangu block 8 的服务评测配置见该报告 §3.4，使用 `op8_threshold_canvas.yaml`（阈值 0.9、批量 confirm-fuse）。
+- 已部署 SGLang 1.0.1 时，可按 [固定宽度图评测指南](../../../sglang_adapter/sg101/README.md) 使用单卡 BF16、Triton、固定宽度 8、eager prefill 和流式 MedEvalKit 客户端。96 并发是该轮四集全量测试的起点。Qwen 阈值 1.0、canvas 2048，OpenPangu 阈值 0.9、canvas 1024，均关闭 confirm-fuse。使用与模型族匹配的已打包权重。
+
+### 正式评测和速度实验
+
+- **四集正式评测**优先用 [评测阶段脚本](scripts/openpangu_eval_stage.sh) 的 `EVAL_MODE=ragged`。在空闲卡上每卡 1 个 worker，`RAGGED_SLOTS=64 RAGGED_OVERLAP=2 RAGGED_MAX_PROMPT=1792`。四集共 42,694 题的 4 卡实测端到端时间为 Qwen3-VL 15.6 分钟、OpenPangu-VL 21.6 分钟。共享卡可用脚本的 `EVAL_MODE=hf EVAL_BATCH_SIZE=1`，按显存预算设置 `EVAL_MEM_CAP_GB`。换评测集或像素上限时先检查融合后的最长 prompt。
+- **Qwen3-VL 单卡热态速度实验**可从固定宽度 8、128 并发、静态池 0.40、阈值 1.0、`DVLM_FDFO_STEPS=9 DVLM_PREFILL_WAIT=2` 开始。2026-12-24 同卡 VQA_RAD 全量 451 题加 PMC_VQA 抽样 1,536 题的结果是 HF Ragged 11.004 题/秒、SGLang burst 14.449 题/秒、加 Tick 14.458 题/秒。计加载、建图、预热到退出分别为 214.4、210.0、212.6 秒，均未计判分。两组 SGLang 在 VQA_RAD 都比 HF 少答对 9 题。复现实验见 [burst](../../../sglang_adapter/sg101/burst/README.md) 和 [Tick](../../../sglang_adapter/sg101/burst/tick/README.md)。
+- **OpenPangu-VL 单卡离线批评测**优先用 Ragged。该同卡题单上 Ragged 为 7.982 题/秒，SGLang 最快的合批复测为 7.516 题/秒，冷启动口径分别为 288.4 和 331.8 秒。九步、紧凑词表投影和分段视觉的结果留作独立实验。新配置进入正式评测前，用相同题单完成四集逐题复评，按每集可接受的精度差验收。
+
+原始记录在本机 `data/dvlm/outputs/diffusionvl_openpanguvl_combined224k/` 下。Ragged 四集见 `prep/REPORT_batch_inference.md`，SGLang 1.0.1 四集和同卡实验分别见 `sg101_20261223_zgllho/REPORT.md` 与其下的 `tick_20261224_g8PrZ3/night25/GPU3.md`。
+
 ## Environment facts (do not re-derive, these cost real debugging time)
 
-- Repo: `/public/xuemaixuan/codes/DiffusionVL` (venv: `.venv/`, torch **2.10+** required)
+- Repo: `/public/xuemaixuan/codes/DiffusionVL` (venv: `.venv/`, torch **2.10** is the validated training version)
 - **Never run vision training on torch 2.9.x** — its Conv3d bf16 regression routes the
   Qwen3-VL patch-embed to `slow_conv_dilated3d` and makes steps ~20× slower (36s vs 1.9s).
   If steps are suddenly ~30s+, check `python -c "import torch; print(torch.__version__)"`.
@@ -35,11 +57,10 @@ Qwen3-VL flow: **ms-swift Qwen3-VL checkpoint → AR2Diffusion base ckpt → fin
 - Expected healthy training: **~1.9s/step, 8×100% GPU util, 47-50GB/GPU**. 3135 steps
   (20080 samples × 5 epochs ÷ global batch 32) ≈ 1.6h.
 
-## Hard constraints
+## Reference Qwen3-VL training configuration
 
 1. **Global batch = 32** (per_device 4 × accum 1 × 8 GPUs). It is the optimization
-   contract with lr 1e-5 / cosine / warmup 0.03. Changing it requires re-tuning LR and
-   breaks comparability — treat as out of scope unless the user explicitly asks.
+   contract with lr 1e-5 / cosine / warmup 0.03. Keep it fixed when comparing against the reference run. Revisit LR if you change the global batch.
 2. **`GRAD_CKPT=True` (gradient checkpointing ON) at per_device=4.** Without it,
    long-sequence batches OOM (~111GB activations + fragmentation vs 139.8GB).
    Only disable if PER_DEVICE_BS is dropped to 2.
