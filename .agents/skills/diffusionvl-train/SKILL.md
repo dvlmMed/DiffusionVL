@@ -29,6 +29,8 @@ Qwen3-VL flow: **ms-swift Qwen3-VL checkpoint → AR2Diffusion base ckpt → fin
 
 以上优化步时间对应各自数据和全局 batch 32。启动入口见下文的 Qwen3-VL 步骤和 [OpenPangu-VL 训练章节](#openpangu-vl-convert--train--package--infer)。
 
+单机减少卡数时，按 `GPU_NUM × PER_DEVICE_BS × GRAD_ACCUM = 32` 保持参考全局 batch。在每卡 4 条样本能装下的前提下，8、4、2、1 卡分别用 `GRAD_ACCUM=1/2/4/8`。同时设置 `CUDA_VISIBLE_DEVICES` 和训练脚本的 GPU 数参数，保留 `GRAD_CKPT=True`。单卡、双卡是换算配置，先跑少量优化步确认显存和速度。显存不足时，降低每卡样本数并相应增加累积步数。
+
 ### 推理
 
 - 打包后先用 [单图 HF 推理](../../../infer_self_contained.py) 做正确性检查。已有 HF 批量流程可用 [按融合后 prompt 长度分桶的推理](../../../infer_self_contained_parallel.py)，以保持同批样本的块对齐。
@@ -40,6 +42,36 @@ Qwen3-VL flow: **ms-swift Qwen3-VL checkpoint → AR2Diffusion base ckpt → fin
 - **四集正式评测**优先用 [评测阶段脚本](scripts/openpangu_eval_stage.sh) 的 `EVAL_MODE=ragged`。在空闲卡上每卡 1 个 worker，`RAGGED_SLOTS=64 RAGGED_OVERLAP=2 RAGGED_MAX_PROMPT=1792`。四集共 42,694 题的 4 卡实测端到端时间为 Qwen3-VL 15.6 分钟、OpenPangu-VL 21.6 分钟。共享卡可用脚本的 `EVAL_MODE=hf EVAL_BATCH_SIZE=1`，按显存预算设置 `EVAL_MEM_CAP_GB`。换评测集或像素上限时先检查融合后的最长 prompt。
 - **Qwen3-VL 单卡热态速度实验**可从固定宽度 8、128 并发、静态池 0.40、阈值 1.0、`DVLM_FDFO_STEPS=9 DVLM_PREFILL_WAIT=2` 开始。2026-12-24 同卡 VQA_RAD 全量 451 题加 PMC_VQA 抽样 1,536 题的结果是 HF Ragged 11.004 题/秒、SGLang burst 14.449 题/秒、加 Tick 14.458 题/秒。计加载、建图、预热到退出分别为 214.4、210.0、212.6 秒，均未计判分。两组 SGLang 在 VQA_RAD 都比 HF 少答对 9 题。复现实验见 [burst](../../../sglang_adapter/sg101/burst/README.md) 和 [Tick](../../../sglang_adapter/sg101/burst/tick/README.md)。
 - **OpenPangu-VL 单卡离线批评测**优先用 Ragged。该同卡题单上 Ragged 为 7.982 题/秒，SGLang 最快的合批复测为 7.516 题/秒，冷启动口径分别为 288.4 和 331.8 秒。九步、紧凑词表投影和分段视觉的结果留作独立实验。新配置进入正式评测前，用相同题单完成四集逐题复评，按每集可接受的精度差验收。
+
+
+#### 按可用 GPU 数量选择评测配置
+
+以下耗时均为 SLAKE、VQA_RAD、PATH_VQA、PMC_VQA 共 42,694 题的全流程实测。两个后端的记录来自各自的全量运行，适合估算排期。
+
+| 空闲 GPU | HF Ragged | SGLang 1.0.1 固定宽度 8 | 已核实的全量耗时 |
+|---|---|---|---|
+| 1 张 | `GPUS=0`，每卡 1 个 worker | 1 卡 1 个服务，96 slots，使用流水客户端 | SGLang：Qwen3-VL 约 73 分钟，OpenPangu-VL 约 100 分钟 |
+| 2 张 | `GPUS=0,1`，各卡处理独立分片 | 每卡 1 个服务，分别绑定端口 31000、31001，客户端分发请求 | 这两套配置暂无双卡四集全流程实测 |
+| 4 张 | `GPUS=0,1,2,3`，各卡处理独立分片 | 每卡 1 个服务，使用 4 个不同端口 | HF Ragged：Qwen3-VL 15.6 分钟，OpenPangu-VL 21.6 分钟 |
+
+Ragged 使用表中的 `GPUS` 值运行同一个评测入口，保留 `WORKERS_PER_GPU=1`：
+
+```bash
+RUN_NAME="$run_name" RUN_DIR="$ckpt" EVALKIT="$evalkit" DATASETS_PATH="$datasets_path" \
+GPUS=0,1 EVAL_MODE=ragged WORKERS_PER_GPU=1 RAGGED_SLOTS=64 RAGGED_OVERLAP=2 \
+  bash .agents/skills/diffusionvl-train/scripts/openpangu_eval_stage.sh
+```
+
+SGLang 多卡各自加载一份模型并分发请求。按 [SGLang 启动指南](../../../sglang_adapter/sg101/README.md) 配好虚拟环境和流水客户端，在独立终端各启动一个服务。双卡示例如下，`family` 取 `qwen` 或 `openpangu`：
+
+```bash
+# 终端 1
+CUDA_VISIBLE_DEVICES=0 bash sglang_adapter/run_eval_graph.sh "$family" "$ckpt" 31000 96
+# 终端 2
+CUDA_VISIBLE_DEVICES=1 bash sglang_adapter/run_eval_graph.sh "$family" "$ckpt" 31001 96
+```
+
+在评测客户端设置 `SGLANG_EVAL_URLS=http://127.0.0.1:31000,http://127.0.0.1:31001`。单卡只填一个端点，四卡填四个端点。`SGLANG_EVAL_CONCURRENCY` 控制客户端总在途请求数，单卡实测用 96，多卡从 96 起按吞吐和显存调整。记录服务启动、正式推理和评分耗时，换卡数后先跑同题小样本检查再排全量。
 
 原始记录在本机 `data/dvlm/outputs/diffusionvl_openpanguvl_combined224k/` 下。Ragged 四集见 `prep/REPORT_batch_inference.md`，SGLang 1.0.1 四集和同卡实验分别见 `sg101_20261223_zgllho/REPORT.md` 与其下的 `tick_20261224_g8PrZ3/night25/GPU3.md`。
 
